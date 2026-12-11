@@ -22,6 +22,7 @@ import orderRoutes from './routes/orders.js';
 import workspaceRoutes from './routes/workspace.js';
 import { createWaRouter, createWaWebhookRouter } from './routes/wa.js';
 import uploadRoutes, { UPLOAD_DIR } from './routes/uploads.js';
+import { renderShowcasePage } from './lib/showcasePage.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SHARED_UPLOADS = path.join(__dirname, '..', 'website-backend', 'uploads');
@@ -61,6 +62,7 @@ if (fs.existsSync(SHARED_UPLOADS)) {
 }
 
 app.get('/', (_req, res) => res.json({ service: 'Koncept Print App Backend (Showkase)', health: '/api/health' }));
+app.get('/showcase/:slug', renderShowcasePage);
 app.get('/api/health', async (_req, res) => {
   let pgOk = false;
   try {

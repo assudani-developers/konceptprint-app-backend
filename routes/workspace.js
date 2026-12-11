@@ -184,6 +184,7 @@ function settingsPayload(s) {
     brandColor: s.brandColor || '#6B1D2F',
     logoUrl: s.logoUrl || '',
     retailEnabled: s.retailEnabled !== false,
+    publicWebUrl: s.publicWebUrl || '',
     businessDiscount: s.businessDiscount ?? 10,
     resellerDiscount: s.resellerDiscount ?? 20,
     contactPerson: s.contactPerson || '',
@@ -720,7 +721,7 @@ r.patch('/team/:id', (req, res) => {
 // ---- Workspace Settings (all 11 Showkase tabs + Retail ON/OFF) ----
 r.put('/settings', (req, res) => {
   const patch = {};
-  const strKeys = ['workspaceName', 'workspaceInitials', 'brandColor', 'logoUrl', 'storeName', 'contactPerson', 'whatsapp', 'email', 'gstin', 'address', 'country', 'currency', 'numberStyle', 'taxLabel', 'taxName', 'quoteTerms', 'bankDetails', 'upiId', 'invoiceTerms'];
+  const strKeys = ['workspaceName', 'workspaceInitials', 'brandColor', 'logoUrl', 'publicWebUrl', 'storeName', 'contactPerson', 'whatsapp', 'email', 'gstin', 'address', 'country', 'currency', 'numberStyle', 'taxLabel', 'taxName', 'quoteTerms', 'bankDetails', 'upiId', 'invoiceTerms'];
   for (const k of strKeys) {
     if (req.body[k] != null) patch[k] = str(req.body[k], k === 'quoteTerms' || k === 'bankDetails' || k === 'invoiceTerms' ? 1200 : 200);
   }

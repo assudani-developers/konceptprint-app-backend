@@ -8,7 +8,7 @@ const r = Router();
 r.use(optionalUser);
 const s = (v, n = 300) => (typeof v === 'string' ? v.trim().slice(0, n) : '');
 
-function hydrateShowcase(sc, user) {
+export function hydrateShowcase(sc, user) {
   const allProducts = col('products').filter((p) => p.active);
   const byId = Object.fromEntries(allProducts.map((p) => [p.id, withMeta(p, user)]));
   const products = (sc.productIds || [])
