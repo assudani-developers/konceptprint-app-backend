@@ -3,8 +3,8 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import {
   col, findById, insert, update, remove, code, slugify,
-  getSettings, setSettings, getRoot, patchRoot, withTransaction, upsertRowDirect,
-  getPool, getSnapshot,
+  getSettings, setSettings, getRoot, patchRoot, atomicPoTransition, upsertRowDirect,
+  getRolesMatrix, getErrorLogs, getSnapshot,
 } from '../lib/db.js';
 import { withMeta } from './catalog.js';
 import { optionalUser } from '../lib/auth.js';
@@ -635,26 +635,12 @@ r.patch('/purchase-orders/:id', async (req, res, next) => {
     const po = findById('purchaseOrders', req.params.id);
     if (!po) return res.status(404).json({ error: 'Purchase order not found' });
     const nextStatus = req.body.status ? str(req.body.status, 30) : po.status;
-    let shouldCreditStock = false;
-
-    await withTransaction(async (client) => {
-      const locked = await client.query(
-        `SELECT data, status FROM collections WHERE col_name = 'purchaseOrders' AND id = $1 FOR UPDATE`,
-        [req.params.id]
-      );
-      const currentStatus = locked.rows[0]?.status || locked.rows[0]?.data?.status || po.status;
-      shouldCreditStock = nextStatus === 'received' && currentStatus !== 'received';
-      const nextDoc = {
-        ...po,
-        status: nextStatus,
-        ...(req.body.balanceToPay != null ? { balanceToPay: num(req.body.balanceToPay, 0) } : {}),
-        updatedAt: new Date().toISOString(),
-      };
-      await client.query(
-        `UPDATE collections SET status = $1, data = $2, updated_at = NOW() WHERE col_name = 'purchaseOrders' AND id = $3`,
-        [nextStatus, JSON.stringify(nextDoc), req.params.id]
-      );
-    });
+    const shouldCreditStock = await atomicPoTransition(
+      req.params.id,
+      nextStatus,
+      req.body.balanceToPay != null ? num(req.body.balanceToPay, 0) : null,
+      po
+    );
 
     const updated = update('purchaseOrders', req.params.id, {
       status: nextStatus,
@@ -744,13 +730,7 @@ r.put('/settings', (req, res) => {
 // ---- RBAC Matrix, Error Tracker & Backup ----
 r.get('/roles', async (_req, res, next) => {
   try {
-    const p = getPool();
-    const [{ rows: roles }, { rows: permissions }, { rows: mappings }] = await Promise.all([
-      p.query('SELECT id, name, description FROM roles ORDER BY id'),
-      p.query('SELECT id, key, description, module FROM permissions ORDER BY module, key'),
-      p.query('SELECT rp.role_id, pm.key FROM role_permissions rp JOIN permissions pm ON pm.id = rp.permission_id'),
-    ]);
-    res.json({ roles, permissions, mappings });
+    res.json(await getRolesMatrix());
   } catch (err) {
     next(err);
   }
@@ -758,8 +738,7 @@ r.get('/roles', async (_req, res, next) => {
 
 r.get('/errors', async (_req, res, next) => {
   try {
-    const { rows } = await getPool().query('SELECT id, service, level, method, path, status_code, message, request_id, user_id, ip, created_at FROM error_logs ORDER BY created_at DESC LIMIT 200');
-    res.json(rows);
+    res.json(await getErrorLogs());
   } catch (err) {
     next(err);
   }

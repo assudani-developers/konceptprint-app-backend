@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import express from 'express';
-import { loadDb, close, insert, getSnapshot, getPool } from './lib/db.js';
+import { loadDb, close, insert, getSnapshot, pingDb, dbDriver } from './lib/db.js';
 import { verifyJwt } from './lib/auth.js';
 import {
   corsMiddleware,
@@ -64,15 +64,16 @@ if (fs.existsSync(SHARED_UPLOADS)) {
 app.get('/', (_req, res) => res.json({ service: 'Koncept Print App Backend (Showkase)', health: '/api/health' }));
 app.get('/showcase/:slug', renderShowcasePage);
 app.get('/api/health', async (_req, res) => {
-  let pgOk = false;
+  let dbOk = false;
   try {
-    await getPool().query('SELECT 1');
-    pgOk = true;
+    dbOk = await pingDb();
   } catch {}
-  res.status(pgOk ? 200 : 503).json({
-    ok: pgOk,
+  res.status(dbOk ? 200 : 503).json({
+    ok: dbOk,
     service: 'koncept-app-backend',
-    postgres: pgOk,
+    dbDriver,
+    mongodb: dbDriver === 'mongodb' ? dbOk : false,
+    postgres: dbDriver === 'postgres' ? dbOk : false,
     redis: isRedisReady(),
     uptimeSec: Math.round(process.uptime()),
   });
