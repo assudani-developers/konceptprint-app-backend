@@ -704,7 +704,7 @@ r.patch('/team/:id', (req, res) => {
   res.json(updated);
 });
 
-// ---- Workspace Settings (all 11 Showkase tabs + Retail ON/OFF) ----
+// ---- Workspace Settings (all tabs + Retail ON/OFF) ----
 r.put('/settings', (req, res) => {
   const patch = {};
   const strKeys = ['workspaceName', 'workspaceInitials', 'brandColor', 'logoUrl', 'publicWebUrl', 'storeName', 'contactPerson', 'whatsapp', 'email', 'gstin', 'address', 'country', 'currency', 'numberStyle', 'taxLabel', 'taxName', 'quoteTerms', 'bankDetails', 'upiId', 'invoiceTerms'];

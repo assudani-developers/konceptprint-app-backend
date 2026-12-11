@@ -61,8 +61,9 @@ if (fs.existsSync(SHARED_UPLOADS)) {
   app.use('/uploads', express.static(SHARED_UPLOADS, staticOpts));
 }
 
-app.get('/', (_req, res) => res.json({ service: 'Koncept Print App Backend (Showkase)', health: '/api/health' }));
+app.get('/', (_req, res) => res.json({ service: 'Koncept Print App Backend', health: '/api/health' }));
 app.get('/showcase/:slug', renderShowcasePage);
+app.get('/board/:slug', renderShowcasePage);
 app.get('/api/health', async (_req, res) => {
   let dbOk = false;
   try {
