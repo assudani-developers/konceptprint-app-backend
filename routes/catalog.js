@@ -35,6 +35,8 @@ export const withMeta = (p, user) => {
     minQty: sorted[0]?.min || 1,
     inStock: !p.trackStock || p.stock >= (sorted[0]?.min || 1),
     stock: p.trackStock ? p.stock : null,
+    gstStock: p.trackStock ? (p.gstStock ?? p.stock ?? 0) : 0,
+    nonGstStock: p.trackStock ? (p.nonGstStock ?? 0) : 0,
     blankEnabled: !!blankSorted.length,
     ...blank,
   };

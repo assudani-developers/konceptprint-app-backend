@@ -4,7 +4,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import {
   col, findById, insert, update, remove, code, slugify,
-  getSettings, setSettings, getRoot, patchRoot, atomicPoTransition, upsertRowDirect,
+  getSettings, setSettings, getRoot, patchRoot, withTransaction, atomicStockDelta, atomicPoTransition, upsertRowDirect,
   getRolesMatrix, getErrorLogs, getSnapshot,
 } from '../lib/db.js';
 import { withMeta } from './catalog.js';
@@ -133,9 +133,14 @@ export function buildNewProduct(body, categories = col('categories'), products =
   const sku = str(body.sku, 60) || code('KP');
   if (products.some((product) => product.sku?.toLowerCase() === sku.toLowerCase())) return { error: 'That SKU is already in use.' };
 
-  const stock = body.stock == null || body.stock === '' ? 0 : Number(body.stock);
+  const rawGst = body.gstStock == null || body.gstStock === '' ? null : Number(body.gstStock);
+  const rawNonGst = body.nonGstStock == null || body.nonGstStock === '' ? null : Number(body.nonGstStock);
+  const rawStock = body.stock == null || body.stock === '' ? 0 : Number(body.stock);
   const lowStock = body.lowStock == null || body.lowStock === '' ? 0 : Number(body.lowStock);
-  if (!Number.isInteger(stock) || stock < 0 || !Number.isInteger(lowStock) || lowStock < 0) {
+  const gstStock = rawGst != null ? rawGst : (rawNonGst != null ? 0 : rawStock);
+  const nonGstStock = rawNonGst != null ? rawNonGst : 0;
+  const stock = gstStock + nonGstStock;
+  if (!Number.isInteger(gstStock) || gstStock < 0 || !Number.isInteger(nonGstStock) || nonGstStock < 0 || !Number.isInteger(lowStock) || lowStock < 0) {
     return { error: 'Stock and low-stock alert quantities must be whole numbers of zero or more.' };
   }
   const images = Array.isArray(body.images)
@@ -162,7 +167,9 @@ export function buildNewProduct(body, categories = col('categories'), products =
       active: body.active !== false,
       featured: body.featured === true,
       corporate: body.corporate === true,
-      trackStock: body.trackStock === true,
+      trackStock: body.trackStock === true || stock > 0,
+      gstStock,
+      nonGstStock,
       stock,
       lowStock,
       blankEnabled: false,
@@ -197,8 +204,13 @@ export function productExtras(b = {}, { canSeeCosts: managers = true } = {}) {
 export function workspaceProduct(p, managers) {
   const { supplierId, supplierPrice, ...rest } = p;
   const sup = managers && supplierId ? findById('suppliers', supplierId) : null;
+  const gstStock = p.gstStock != null ? Math.max(0, Math.floor(num(p.gstStock, 0))) : Math.max(0, Math.floor(num(p.stock, 0)));
+  const nonGstStock = p.nonGstStock != null ? Math.max(0, Math.floor(num(p.nonGstStock, 0))) : 0;
   return {
     ...rest,
+    gstStock,
+    nonGstStock,
+    stock: gstStock + nonGstStock,
     tags: p.tags || [], replyCodes: p.replyCodes || [], brandingMethods: p.brandingMethods || [],
     publicCatalogue: p.publicCatalogue !== false,
     minQty: [...(p.tiers || [])].sort((a, b) => a.min - b.min)[0]?.min || 1,
@@ -258,6 +270,10 @@ function settingsPayload(s) {
     upiId: s.upiId || '',
     paymentDueDays: s.paymentDueDays ?? 15,
     invoiceTerms: s.invoiceTerms || '',
+    gstBillPrefix: s.gstBillPrefix || 'GST-',
+    gstBillNextNumber: Math.max(1, Math.floor(num(s.gstBillNextNumber, 1))),
+    nonGstBillPrefix: s.nonGstBillPrefix || 'BILL-',
+    nonGstBillNextNumber: Math.max(1, Math.floor(num(s.nonGstBillNextNumber, 1))),
     watermarkPhotos: !!s.watermarkPhotos,
     clientMockups: !!s.clientMockups,
     designersSeeContact: !!s.designersSeeContact,
@@ -524,9 +540,33 @@ r.patch('/mockups/:id', (req, res) => {
   res.json(updated);
 });
 
-// ---- Payments & Invoices ----
+// ---- Payments & Invoices (Dual Series: With GST vs Without GST + Matching Stock Sync) ----
 const round2 = (n) => Math.round(num(n, 0) * 100) / 100;
 const dayMs = 86400e3;
+const normTaxType = (v) => (['non_gst', 'without_gst', 'no_gst', 'nongst'].includes(String(v || '').toLowerCase()) ? 'non_gst' : 'gst');
+
+function formatBillNo(prefix, seqNo) {
+  const p = String(prefix || '').trim();
+  const n = Math.max(1, Math.floor(Number(seqNo) || 1));
+  return `${p}${String(n).padStart(4, '0')}`;
+}
+
+function allocateInvoiceNumber(mode = 'gst') {
+  if (mode === 'proforma') return code('PRO');
+  const s = getSettings();
+  const isNonGst = mode === 'non_gst';
+  const prefix = isNonGst ? (s.nonGstBillPrefix || 'BILL-') : (s.gstBillPrefix || 'GST-');
+  let seq = Math.max(1, Math.floor(num(isNonGst ? s.nonGstBillNextNumber : s.gstBillNextNumber, 1)));
+  const used = new Set(col('payments').map((p) => String(p.invoiceNumber || '').toUpperCase()));
+  let candidate = formatBillNo(prefix, seq);
+  while (used.has(candidate.toUpperCase())) {
+    seq += 1;
+    candidate = formatBillNo(prefix, seq);
+  }
+  setSettings(isNonGst ? { nonGstBillNextNumber: seq + 1 } : { gstBillNextNumber: seq + 1 });
+  return candidate;
+}
+
 // Older rows had only a status; a 'paid' one counts as fully received.
 function invoiceOut(inv) {
   const amount = round2(inv.amount);
@@ -538,7 +578,20 @@ function invoiceOut(inv) {
   const due = inv.dueDate ? new Date(inv.dueDate) : null;
   const overdue = !cancelled && balance > 0 && due && due.getTime() < Date.now() - dayMs / 2;
   const kind = /proforma/i.test(inv.type || '') ? 'proforma' : 'tax';
-  return { ...inv, amount, receipts, received, balance, payStatus, overdue: !!overdue, kind, invoiceDate: inv.invoiceDate || inv.createdAt };
+  const billingMode = inv.billingMode === 'non_gst' || (kind === 'tax' && num(inv.taxAmount, 0) === 0 && /without|non[_ -]?gst/i.test(inv.type || '')) ? 'non_gst' : 'gst';
+  return {
+    ...inv,
+    amount,
+    receipts,
+    received,
+    balance,
+    payStatus,
+    overdue: !!overdue,
+    kind,
+    billingMode,
+    items: Array.isArray(inv.items) ? inv.items : [],
+    invoiceDate: inv.invoiceDate || inv.createdAt,
+  };
 }
 function periodRange(q) {
   const now = new Date();
@@ -562,7 +615,10 @@ const inRange = (d, [f, t]) => { const x = new Date(d || 0); return x >= f && x 
 function invoiceReport(q = {}) {
   const range = periodRange(q);
   let invoices = col('payments').map(invoiceOut).filter((i) => inRange(i.invoiceDate, range));
-  if (q.kind === 'tax' || q.kind === 'proforma') invoices = invoices.filter((i) => i.kind === q.kind);
+  if (q.kind === 'proforma') invoices = invoices.filter((i) => i.kind === 'proforma');
+  else if (q.kind === 'gst') invoices = invoices.filter((i) => i.kind === 'tax' && i.billingMode !== 'non_gst');
+  else if (q.kind === 'non_gst') invoices = invoices.filter((i) => i.kind === 'tax' && i.billingMode === 'non_gst');
+  else if (q.kind === 'tax') invoices = invoices.filter((i) => i.kind === 'tax');
   const all = invoices;
   if (q.status === 'not_paid') invoices = invoices.filter((i) => ['unpaid', 'part'].includes(i.payStatus));
   else if (q.status === 'overdue') invoices = invoices.filter((i) => i.overdue);
@@ -571,9 +627,18 @@ function invoiceReport(q = {}) {
     .filter((r) => inRange(r.at, range));
   const live = all.filter((i) => i.payStatus !== 'cancelled');
   const tax = live.filter((i) => i.kind === 'tax');
+  const s = getSettings();
   return {
     invoices: invoices.sort((x, y) => new Date(y.invoiceDate) - new Date(x.invoiceDate)),
     receipts: receipts.sort((x, y) => new Date(y.at) - new Date(x.at)),
+    series: {
+      gstBillPrefix: s.gstBillPrefix || 'GST-',
+      gstBillNextNumber: Math.max(1, Math.floor(num(s.gstBillNextNumber, 1))),
+      nextGstBillNumber: formatBillNo(s.gstBillPrefix || 'GST-', Math.max(1, Math.floor(num(s.gstBillNextNumber, 1)))),
+      nonGstBillPrefix: s.nonGstBillPrefix || 'BILL-',
+      nonGstBillNextNumber: Math.max(1, Math.floor(num(s.nonGstBillNextNumber, 1))),
+      nextNonGstBillNumber: formatBillNo(s.nonGstBillPrefix || 'BILL-', Math.max(1, Math.floor(num(s.nonGstBillNextNumber, 1)))),
+    },
     summary: {
       invoiced: round2(tax.reduce((a, i) => a + i.amount, 0)), invoicedCount: tax.length,
       received: round2(receipts.reduce((a, r) => a + num(r.amount, 0), 0)), receivedCount: receipts.length,
@@ -585,33 +650,143 @@ function invoiceReport(q = {}) {
 
 r.get('/payments', (req, res) => res.json(req.query.period || req.query.kind || req.query.status ? invoiceReport(req.query) : col('payments').map(invoiceOut)));
 r.get('/payments/report', (req, res) => res.json(invoiceReport(req.query)));
-r.post('/payments', (req, res) => {
-  const clientName = str(req.body.clientName, 120);
-  if (!clientName) return res.status(400).json({ error: 'Client name is required' });
-  const amount = round2(Math.max(0, num(req.body.amount, 0)));
-  const invoiceDate = isoOrEmpty(req.body.invoiceDate) || new Date().toISOString();
-  const dueDays = num(getSettings().paymentDueDays, 15);
-  const receipts = [];
-  // Old app versions sent status 'paid' when the money was already in.
-  if (req.body.status === 'paid' && amount > 0) receipts.push({ id: code('RC'), amount, method: str(req.body.method || 'UPI / Bank Transfer', 40), at: new Date().toISOString(), ref: '', by: staffName(req) });
-  const row = insert('payments', {
-    invoiceNumber: str(req.body.invoiceNumber || code('INV'), 40),
-    clientName,
-    clientGstin: str(req.body.clientGstin, 20).toUpperCase(),
-    orderNumber: str(req.body.orderNumber, 40),
-    amount,
-    taxAmount: round2(num(req.body.taxAmount, 0)),
-    method: str(req.body.method || 'UPI / Bank Transfer', 40),
-    type: /proforma/i.test(req.body.type || '') ? 'Proforma' : 'Tax Invoice',
-    invoiceDate,
-    dueDate: isoOrEmpty(req.body.dueDate) || new Date(new Date(invoiceDate).getTime() + dueDays * dayMs).toISOString(),
-    status: 'active',
-    receipts,
-    notes: str(req.body.notes, 400),
+r.put('/invoice-series', (req, res) => {
+  const patch = {};
+  if (req.body.gstBillPrefix != null) patch.gstBillPrefix = str(req.body.gstBillPrefix, 20) || 'GST-';
+  if (req.body.gstBillNextNumber != null) {
+    const n = Math.floor(num(req.body.gstBillNextNumber, 0));
+    if (n < 1) return res.status(400).json({ error: 'With-GST starting bill number must be 1 or more.' });
+    patch.gstBillNextNumber = n;
+  }
+  if (req.body.nonGstBillPrefix != null) patch.nonGstBillPrefix = str(req.body.nonGstBillPrefix, 20) || 'BILL-';
+  if (req.body.nonGstBillNextNumber != null) {
+    const n = Math.floor(num(req.body.nonGstBillNextNumber, 0));
+    if (n < 1) return res.status(400).json({ error: 'Without-GST starting bill number must be 1 or more.' });
+    patch.nonGstBillNextNumber = n;
+  }
+  const s = setSettings(patch);
+  res.json({
+    ok: true,
+    gstBillPrefix: s.gstBillPrefix || 'GST-',
+    gstBillNextNumber: s.gstBillNextNumber ?? 1,
+    nextGstBillNumber: formatBillNo(s.gstBillPrefix || 'GST-', s.gstBillNextNumber ?? 1),
+    nonGstBillPrefix: s.nonGstBillPrefix || 'BILL-',
+    nonGstBillNextNumber: s.nonGstBillNextNumber ?? 1,
+    nextNonGstBillNumber: formatBillNo(s.nonGstBillPrefix || 'BILL-', s.nonGstBillNextNumber ?? 1),
   });
-  logActivity('Invoice created', row.invoiceNumber, row.orderNumber, clientName, staffName(req));
-  res.json(invoiceOut(row));
 });
+
+r.post('/payments', async (req, res, next) => {
+  try {
+    const clientName = str(req.body.clientName, 120);
+    if (!clientName) return res.status(400).json({ error: 'Client name is required' });
+    const isProforma = /proforma/i.test(req.body.type || '');
+    const billingMode = normTaxType(req.body.billingMode || (/without|non[_ -]?gst/i.test(req.body.type || '') ? 'non_gst' : 'gst'));
+    const s = getSettings();
+    const gstPct = billingMode === 'non_gst' ? 0 : Math.max(0, Math.min(40, num(req.body.gstPct, s.gstRate ?? 18)));
+    const rawItems = Array.isArray(req.body.items) ? req.body.items : [];
+    const cleanItems = [];
+    for (const it of rawItems.slice(0, 50)) {
+      const qty = Math.floor(num(it.qty, 0));
+      const unitPrice = round2(Math.max(0, num(it.unitPrice, 0)));
+      const productId = str(it.productId, 80);
+      const p = productId ? findById('products', productId) : null;
+      if (productId && !p) return res.status(400).json({ error: 'One of the selected products does not exist.' });
+      if (qty <= 0) return res.status(400).json({ error: 'Item quantity must be at least 1.' });
+      cleanItems.push({
+        productId: p?.id || '',
+        name: str(it.name || p?.name || 'Item', 160),
+        qty,
+        unitPrice,
+        total: round2(qty * unitPrice),
+      });
+    }
+
+    const subtotal = cleanItems.length ? round2(cleanItems.reduce((a, x) => a + x.total, 0)) : round2(Math.max(0, num(req.body.amount, 0)));
+    const taxAmount = billingMode === 'non_gst'
+      ? 0
+      : (cleanItems.length && req.body.taxAmount == null ? round2(subtotal * (gstPct / 100)) : round2(Math.max(0, num(req.body.taxAmount, 0))));
+    const amount = cleanItems.length ? round2(subtotal + taxAmount) : round2(Math.max(0, num(req.body.amount, subtotal + taxAmount)));
+
+    // Atomic deduction from With-GST or Without-GST stock for final bills with tracked products
+    const trackedLines = !isProforma
+      ? cleanItems.filter((x) => {
+          if (!x.productId) return false;
+          const p = findById('products', x.productId);
+          return !!p?.trackStock;
+        }).map((x) => ({ productId: x.productId, name: x.name, qty: x.qty, taxType: billingMode }))
+      : [];
+
+    if (trackedLines.length) {
+      try {
+        await withTransaction(async (client) => {
+          await atomicStockDelta(client, trackedLines, { bucket: billingMode });
+        });
+      } catch (err) {
+        return res.status(err.status || 409).json({ error: err.message });
+      }
+    }
+
+    const customNo = str(req.body.invoiceNumber, 40);
+    const invoiceNumber = customNo || allocateInvoiceNumber(isProforma ? 'proforma' : billingMode);
+    const invoiceDate = isoOrEmpty(req.body.invoiceDate) || new Date().toISOString();
+    const dueDays = num(s.paymentDueDays, 15);
+    const receipts = [];
+    if (req.body.status === 'paid' && amount > 0) {
+      receipts.push({ id: code('RC'), amount, method: str(req.body.method || 'UPI / Bank Transfer', 40), at: new Date().toISOString(), ref: '', by: staffName(req) });
+    }
+    const billType = isProforma ? 'Proforma' : (billingMode === 'non_gst' ? 'Without GST Bill' : 'Tax Invoice');
+    const row = insert('payments', {
+      invoiceNumber,
+      billingMode,
+      gstPct,
+      items: cleanItems,
+      subtotal,
+      clientName,
+      clientGstin: billingMode === 'non_gst' ? '' : str(req.body.clientGstin, 20).toUpperCase(),
+      orderNumber: str(req.body.orderNumber, 40),
+      amount,
+      taxAmount,
+      method: str(req.body.method || 'UPI / Bank Transfer', 40),
+      type: billType,
+      invoiceDate,
+      dueDate: isoOrEmpty(req.body.dueDate) || new Date(new Date(invoiceDate).getTime() + dueDays * dayMs).toISOString(),
+      status: 'active',
+      stockDeducted: trackedLines.length > 0,
+      receipts,
+      notes: str(req.body.notes, 400),
+    });
+
+    for (const line of trackedLines) {
+      const p = findById('products', line.productId);
+      if (!p) continue;
+      insert('stockMoves', {
+        item: p.name,
+        productId: p.id,
+        type: 'out',
+        taxType: billingMode,
+        delta: -line.qty,
+        qty: line.qty,
+        gstBalance: num(p.gstStock, 0),
+        nonGstBalance: num(p.nonGstStock, 0),
+        balance: num(p.stock, 0),
+        ref: row.invoiceNumber,
+        customer: clientName,
+        by: staffName(req),
+        reason: billingMode === 'non_gst' ? 'Without-GST Bill sale' : 'GST Bill sale',
+        at: new Date().toISOString(),
+      });
+    }
+
+    await upsertRowDirect('payments', row).catch(() => {});
+    logActivity('Invoice created', `${row.invoiceNumber} (${billType})`, row.orderNumber, clientName, staffName(req));
+    emitRealtime('workspace', 'payment:created', { id: row.id, invoiceNumber: row.invoiceNumber });
+    res.json(invoiceOut(row));
+  } catch (err) {
+    next(err);
+  }
+});
+
 // Record money received against an invoice (part payments allowed).
 r.post('/payments/:id/receive', (req, res) => {
   const inv = findById('payments', req.params.id);
@@ -626,21 +801,61 @@ r.post('/payments/:id/receive', (req, res) => {
   logActivity('Payment received', `${amount}`, inv.invoiceNumber, inv.clientName, staffName(req));
   res.json(invoiceOut(updated));
 });
-r.patch('/payments/:id', (req, res) => {
-  const inv = findById('payments', req.params.id);
-  if (!inv) return res.status(404).json({ error: 'Payment not found' });
-  const patch = {};
-  if (req.body.status === 'cancelled') patch.status = 'cancelled';
-  else if (req.body.status === 'active') patch.status = 'active';
-  else if (req.body.status === 'paid') {
-    // Mark fully paid: records the remaining balance as one receipt.
-    const cur = invoiceOut(inv);
-    if (cur.balance > 0) patch.receipts = [...cur.receipts, { id: code('RC'), amount: cur.balance, method: str(req.body.method || inv.method || 'UPI / Bank Transfer', 40), at: new Date().toISOString(), ref: '', by: staffName(req) }];
-    patch.status = 'active';
+r.patch('/payments/:id', async (req, res, next) => {
+  try {
+    const inv = findById('payments', req.params.id);
+    if (!inv) return res.status(404).json({ error: 'Payment not found' });
+    const patch = {};
+    if (req.body.status === 'cancelled') {
+      patch.status = 'cancelled';
+      if (inv.stockDeducted && !inv.stockRestored && Array.isArray(inv.items)) {
+        const mode = inv.billingMode === 'non_gst' ? 'non_gst' : 'gst';
+        for (const it of inv.items) {
+          if (!it.productId || !(num(it.qty, 0) > 0)) continue;
+          const p = findById('products', it.productId);
+          if (!p || !p.trackStock) continue;
+          const q = Math.floor(num(it.qty, 0));
+          const curGst = p.gstStock != null ? Math.max(0, Math.floor(num(p.gstStock, 0))) : Math.max(0, Math.floor(num(p.stock, 0)));
+          const curNonGst = Math.max(0, Math.floor(num(p.nonGstStock, 0)));
+          const nextGst = mode === 'gst' ? curGst + q : curGst;
+          const nextNonGst = mode === 'non_gst' ? curNonGst + q : curNonGst;
+          const nextStock = nextGst + nextNonGst;
+          const updProd = update('products', p.id, { gstStock: nextGst, nonGstStock: nextNonGst, stock: nextStock });
+          await upsertRowDirect('products', updProd).catch(() => {});
+          insert('stockMoves', {
+            item: p.name,
+            productId: p.id,
+            type: 'in',
+            taxType: mode,
+            delta: q,
+            qty: q,
+            gstBalance: nextGst,
+            nonGstBalance: nextNonGst,
+            balance: nextStock,
+            ref: inv.invoiceNumber,
+            customer: inv.clientName || '',
+            by: staffName(req),
+            reason: 'Bill cancelled — stock restored',
+            at: new Date().toISOString(),
+          });
+        }
+        patch.stockRestored = true;
+      }
+    } else if (req.body.status === 'active') patch.status = 'active';
+    else if (req.body.status === 'paid') {
+      // Mark fully paid: records the remaining balance as one receipt.
+      const cur = invoiceOut(inv);
+      if (cur.balance > 0) patch.receipts = [...cur.receipts, { id: code('RC'), amount: cur.balance, method: str(req.body.method || inv.method || 'UPI / Bank Transfer', 40), at: new Date().toISOString(), ref: '', by: staffName(req) }];
+      patch.status = 'active';
+    }
+    if (req.body.dueDate != null) patch.dueDate = isoOrEmpty(req.body.dueDate);
+    if (req.body.notes != null) patch.notes = str(req.body.notes, 400);
+    const updated = update('payments', inv.id, patch);
+    await upsertRowDirect('payments', updated).catch(() => {});
+    res.json(invoiceOut(updated));
+  } catch (err) {
+    next(err);
   }
-  if (req.body.dueDate != null) patch.dueDate = isoOrEmpty(req.body.dueDate);
-  if (req.body.notes != null) patch.notes = str(req.body.notes, 400);
-  res.json(invoiceOut(update('payments', inv.id, patch)));
 });
 // Excel-friendly CSV files for Tally / Zoho: all invoices, Zoho import columns, Tally sales vouchers, payments.
 r.get('/payments/export', (req, res) => {
@@ -808,15 +1023,35 @@ r.post('/products', optionalUser, (req, res) => {
   if (result.error) return res.status(400).json({ error: result.error });
 
   const product = insert('products', result.product);
-  if (product.trackStock && product.stock > 0) {
+  if (product.trackStock && product.gstStock > 0) {
     insert('stockMoves', {
       item: product.name,
       productId: product.id,
       type: 'in',
-      delta: product.stock,
-      qty: product.stock,
+      taxType: 'gst',
+      delta: product.gstStock,
+      qty: product.gstStock,
+      gstBalance: product.gstStock,
+      nonGstBalance: product.nonGstStock,
       balance: product.stock,
-      reason: 'Opening stock',
+      reason: 'Opening With-GST stock',
+      ref: product.sku,
+      by: req.user?.name || 'Workspace owner',
+      at: new Date().toISOString(),
+    });
+  }
+  if (product.trackStock && product.nonGstStock > 0) {
+    insert('stockMoves', {
+      item: product.name,
+      productId: product.id,
+      type: 'in',
+      taxType: 'non_gst',
+      delta: product.nonGstStock,
+      qty: product.nonGstStock,
+      gstBalance: product.gstStock,
+      nonGstBalance: product.nonGstStock,
+      balance: product.stock,
+      reason: 'Opening Without-GST stock',
       ref: product.sku,
       by: req.user?.name || 'Workspace owner',
       at: new Date().toISOString(),
@@ -1103,6 +1338,7 @@ r.post('/purchase-orders', requireManager, async (req, res, next) => {
 
   const row = insert('purchaseOrders', {
     number: str(req.body.number || code('PO'), 40),
+    taxType: normTaxType(req.body.taxType || (gstAmount > 0 ? 'gst' : 'non_gst')),
     supplierId: str(req.body.supplierId, 60),
     supplierName,
     clientOrderNumber: str(req.body.clientOrderNumber, 40),
@@ -1126,15 +1362,39 @@ r.post('/purchase-orders', requireManager, async (req, res, next) => {
     next(err);
   }
 });
-// Goods in: raises product stock (when tracked) and writes a ledger line.
-function creditStock({ productId, itemName, qty, ref, customer, by }) {
+// Goods in: raises product stock in With-GST or Without-GST bucket and writes a ledger line.
+function creditStock({ productId, itemName, qty, taxType = 'gst', ref, customer, by, unitCost = null, reason = 'Purchase received' }) {
+  const mode = normTaxType(taxType);
   const p = productId ? findById('products', productId) : null;
+  let nextGst = mode === 'gst' ? qty : 0;
+  let nextNonGst = mode === 'non_gst' ? qty : 0;
   let balance = qty;
   if (p) {
-    balance = num(p.stock, 0) + qty;
-    update('products', p.id, { stock: balance });
+    const curGst = p.gstStock != null ? Math.max(0, Math.floor(num(p.gstStock, 0))) : Math.max(0, Math.floor(num(p.stock, 0)));
+    const curNonGst = Math.max(0, Math.floor(num(p.nonGstStock, 0)));
+    nextGst = mode === 'gst' ? curGst + qty : curGst;
+    nextNonGst = mode === 'non_gst' ? curNonGst + qty : curNonGst;
+    balance = nextGst + nextNonGst;
+    const upd = update('products', p.id, { gstStock: nextGst, nonGstStock: nextNonGst, stock: balance, trackStock: true });
+    upsertRowDirect('products', upd).catch(() => {});
   }
-  return insert('stockMoves', { item: itemName || p?.name || 'Item', productId: p?.id || '', type: 'in', delta: qty, qty, balance, ref, customer, by, reason: 'Purchase received', at: new Date().toISOString() });
+  return insert('stockMoves', {
+    item: itemName || p?.name || 'Item',
+    productId: p?.id || '',
+    type: 'in',
+    taxType: mode,
+    delta: qty,
+    qty,
+    gstBalance: nextGst,
+    nonGstBalance: nextNonGst,
+    balance,
+    ...(unitCost != null ? { unitCost: num(unitCost, 0) } : {}),
+    ref,
+    customer,
+    by,
+    reason,
+    at: new Date().toISOString(),
+  });
 }
 function poOut(po) {
   const items = (po.items || []).map((it) => ({ ...it, receivedQty: Math.min(num(it.qty, 0), num(it.receivedQty, po.status === 'received' ? it.qty : 0)) }));
@@ -1166,8 +1426,9 @@ r.post('/purchase-orders/:id/receive', requireManager, (req, res) => {
   }
   if (!got.length) return res.status(400).json({ error: 'Enter how many pieces came in.' });
   const at = isoOrEmpty(req.body.date) || new Date().toISOString();
-  for (const g of got) creditStock({ productId: g.productId, itemName: g.itemName, qty: g.qty, ref: po.number, customer: po.supplierName, by: staffName(req) });
-  const updated = update('purchaseOrders', po.id, { items, deliveries: [{ id: code('GRN'), at, lines: got, note: str(req.body.note, 300), by: staffName(req) }, ...(po.deliveries || [])].slice(0, 100) });
+  const mode = normTaxType(req.body.taxType || po.taxType || 'gst');
+  for (const g of got) creditStock({ productId: g.productId, itemName: g.itemName, qty: g.qty, taxType: mode, ref: po.number, customer: po.supplierName, by: staffName(req) });
+  const updated = update('purchaseOrders', po.id, { taxType: mode, items, deliveries: [{ id: code('GRN'), at, taxType: mode, lines: got, note: str(req.body.note, 300), by: staffName(req) }, ...(po.deliveries || [])].slice(0, 100) });
   const out = poOut(updated);
   update('purchaseOrders', po.id, { status: out.status });
   logActivity('Goods received', got.map((g) => `${g.qty} × ${g.itemName}`).join(', '), po.number, po.supplierName, staffName(req));
@@ -1210,7 +1471,7 @@ r.patch('/purchase-orders/:id', requireManager, async (req, res, next) => {
       const cur = poOut({ ...po, status: 'open' });
       items = cur.items.map((it) => {
         const left = num(it.qty, 0) - num(it.receivedQty, 0);
-        if (left > 0) creditStock({ productId: it.productId, itemName: it.itemName || po.itemsSummary, qty: left, ref: po.number, customer: po.supplierName, by: staffName(req) });
+        if (left > 0) creditStock({ productId: it.productId, itemName: it.itemName || po.itemsSummary, qty: left, taxType: po.taxType || 'gst', ref: po.number, customer: po.supplierName, by: staffName(req) });
         return { ...it, receivedQty: num(it.qty, 0) };
       });
       logActivity('PO received', po.itemsSummary || po.number, po.number, po.supplierName, staffName(req));
@@ -1274,7 +1535,7 @@ r.patch('/team/:id', ownerOrAdmin, (req, res) => {
 // ---- Workspace Settings (all tabs + Retail ON/OFF) ----
 r.put('/settings', ownerOrAdmin, (req, res) => {
   const patch = {};
-  const strKeys = ['workspaceName', 'workspaceInitials', 'brandColor', 'logoUrl', 'publicWebUrl', 'storeName', 'contactPerson', 'whatsapp', 'email', 'gstin', 'address', 'country', 'currency', 'numberStyle', 'taxLabel', 'taxName', 'quoteTerms', 'bankDetails', 'upiId', 'invoiceTerms', 'smtpHost', 'smtpUser', 'smtpFrom'];
+  const strKeys = ['workspaceName', 'workspaceInitials', 'brandColor', 'logoUrl', 'publicWebUrl', 'storeName', 'contactPerson', 'whatsapp', 'email', 'gstin', 'address', 'country', 'currency', 'numberStyle', 'taxLabel', 'taxName', 'quoteTerms', 'bankDetails', 'upiId', 'invoiceTerms', 'gstBillPrefix', 'nonGstBillPrefix', 'smtpHost', 'smtpUser', 'smtpFrom'];
   for (const k of strKeys) {
     if (req.body[k] != null) patch[k] = str(req.body[k], k === 'quoteTerms' || k === 'bankDetails' || k === 'invoiceTerms' ? 1200 : 200);
   }
@@ -1287,9 +1548,11 @@ r.put('/settings', ownerOrAdmin, (req, res) => {
   for (const k of ['retailEnabled', 'cgstSgst', 'roundOff', 'trackStock', 'productionTracking', 'combineVariantsForSlabs', 'watermarkPhotos', 'clientMockups', 'designersSeeContact', 'requireTwoFactor']) {
     if (typeof req.body[k] === 'boolean') patch[k] = req.body[k];
   }
-  for (const k of ['businessDiscount', 'resellerDiscount', 'gstRate', 'quoteValidityDays', 'samplePickupDays', 'sampleOverdueDays', 'paymentDueDays', 'smtpPort']) {
+  for (const k of ['businessDiscount', 'resellerDiscount', 'gstRate', 'quoteValidityDays', 'samplePickupDays', 'sampleOverdueDays', 'paymentDueDays', 'gstBillNextNumber', 'nonGstBillNextNumber', 'smtpPort']) {
     if (req.body[k] != null) patch[k] = num(req.body[k], 0);
   }
+  if (patch.gstBillNextNumber != null) patch.gstBillNextNumber = Math.max(1, Math.floor(patch.gstBillNextNumber));
+  if (patch.nonGstBillNextNumber != null) patch.nonGstBillNextNumber = Math.max(1, Math.floor(patch.nonGstBillNextNumber));
   if (Array.isArray(req.body.variantOptions)) patch.variantOptions = req.body.variantOptions.slice(0, 20);
   if (Array.isArray(req.body.brandingMethods)) patch.brandingMethods = req.body.brandingMethods.map((x) => str(x, 60)).filter(Boolean).slice(0, 30);
 
@@ -1320,6 +1583,77 @@ r.post('/backup', async (_req, res, next) => {
     const backupDir = process.env.BACKUP_DIR || path.join(__dirname, '..', '..', 'backups');
     const info = await runJsonBackup({ backupDir, serviceName: 'app-backend', getSnapshot });
     res.json({ ok: true, ...info, file: path.basename(info.file) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ---- Direct Inventory Add / Adjust (With GST vs Without GST stock) ----
+r.post('/stock-moves', async (req, res, next) => {
+  try {
+    const productId = str(req.body.productId, 80);
+    const p = findById('products', productId);
+    if (!p) return res.status(404).json({ error: 'Select a valid product.' });
+    const mode = req.body.mode === 'out' ? 'out' : 'in';
+    const taxType = normTaxType(req.body.taxType || 'gst');
+    const qty = Math.floor(num(req.body.qty, 0));
+    if (!(qty > 0)) return res.status(400).json({ error: 'Enter a whole quantity of 1 or more.' });
+
+    const curGst = p.gstStock != null ? Math.max(0, Math.floor(num(p.gstStock, 0))) : Math.max(0, Math.floor(num(p.stock, 0)));
+    const curNonGst = Math.max(0, Math.floor(num(p.nonGstStock, 0)));
+    if (mode === 'out') {
+      if (taxType === 'gst' && qty > curGst) {
+        return res.status(409).json({ error: `Only ${curGst} pcs left in With-GST stock for ${p.name}.` });
+      }
+      if (taxType === 'non_gst' && qty > curNonGst) {
+        return res.status(409).json({ error: `Only ${curNonGst} pcs left in Without-GST stock for ${p.name}.` });
+      }
+    }
+
+    const delta = mode === 'in' ? qty : -qty;
+    const nextGst = taxType === 'gst' ? curGst + delta : curGst;
+    const nextNonGst = taxType === 'non_gst' ? curNonGst + delta : curNonGst;
+    const nextTotal = nextGst + nextNonGst;
+    const updatedProduct = update('products', p.id, {
+      gstStock: nextGst,
+      nonGstStock: nextNonGst,
+      stock: nextTotal,
+      trackStock: true,
+    });
+    await upsertRowDirect('products', updatedProduct).catch(() => {});
+
+    const supplierName = str(req.body.supplierName, 140);
+    const billNo = str(req.body.billNo, 60);
+    const reason = str(req.body.reason, 160) || (mode === 'in'
+      ? (taxType === 'gst' ? 'Inventory added (With GST)' : 'Inventory added (Without GST)')
+      : (taxType === 'gst' ? 'Inventory deducted (With GST)' : 'Inventory deducted (Without GST)'));
+    const move = insert('stockMoves', {
+      item: p.name,
+      productId: p.id,
+      type: mode,
+      taxType,
+      delta,
+      qty,
+      gstBalance: nextGst,
+      nonGstBalance: nextNonGst,
+      balance: nextTotal,
+      ...(req.body.unitCost != null && req.body.unitCost !== '' ? { unitCost: round2(num(req.body.unitCost, 0)) } : {}),
+      ref: billNo || p.sku,
+      customer: supplierName,
+      note: str(req.body.note, 300),
+      reason,
+      by: staffName(req),
+      at: new Date().toISOString(),
+    });
+    logActivity(
+      mode === 'in' ? 'Inventory added' : 'Inventory adjusted',
+      `${qty} × ${p.name} (${taxType === 'gst' ? 'With GST' : 'Without GST'})`,
+      billNo || p.sku,
+      supplierName,
+      staffName(req)
+    );
+    emitRealtime('workspace', 'product:stock', { productId: p.id, gstStock: nextGst, nonGstStock: nextNonGst, stock: nextTotal });
+    res.status(201).json({ move, product: workspaceProduct(updatedProduct, canSeeCosts(req.staff)) });
   } catch (err) {
     next(err);
   }
@@ -1368,10 +1702,40 @@ r.patch('/products/:id', (req, res) => {
     patch.tiers = tiers; patch.quantities = tiers.map((t) => t.min);
   }
   // Stock correction is logged in the ledger, never set silently.
-  if (b.stock != null && Number.isInteger(Number(b.stock)) && Number(b.stock) >= 0 && Number(b.stock) !== num(p.stock, 0)) {
+  if (b.gstStock != null || b.nonGstStock != null) {
+    const curGst = p.gstStock != null ? Math.max(0, Math.floor(num(p.gstStock, 0))) : Math.max(0, Math.floor(num(p.stock, 0)));
+    const curNonGst = Math.max(0, Math.floor(num(p.nonGstStock, 0)));
+    const nextGst = b.gstStock != null && Number.isInteger(Number(b.gstStock)) && Number(b.gstStock) >= 0 ? Number(b.gstStock) : curGst;
+    const nextNonGst = b.nonGstStock != null && Number.isInteger(Number(b.nonGstStock)) && Number(b.nonGstStock) >= 0 ? Number(b.nonGstStock) : curNonGst;
+    patch.gstStock = nextGst;
+    patch.nonGstStock = nextNonGst;
+    patch.stock = nextGst + nextNonGst;
+    patch.trackStock = true;
+    if (nextGst !== curGst) {
+      insert('stockMoves', {
+        item: p.name, productId: p.id, type: nextGst > curGst ? 'in' : 'out', taxType: 'gst',
+        delta: nextGst - curGst, qty: Math.abs(nextGst - curGst), gstBalance: nextGst, nonGstBalance: nextNonGst, balance: patch.stock,
+        reason: str(b.stockReason, 120) || 'With-GST stock correction', ref: p.sku, by: staffName(req), at: new Date().toISOString(),
+      });
+    }
+    if (nextNonGst !== curNonGst) {
+      insert('stockMoves', {
+        item: p.name, productId: p.id, type: nextNonGst > curNonGst ? 'in' : 'out', taxType: 'non_gst',
+        delta: nextNonGst - curNonGst, qty: Math.abs(nextNonGst - curNonGst), gstBalance: nextGst, nonGstBalance: nextNonGst, balance: patch.stock,
+        reason: str(b.stockReason, 120) || 'Without-GST stock correction', ref: p.sku, by: staffName(req), at: new Date().toISOString(),
+      });
+    }
+  } else if (b.stock != null && Number.isInteger(Number(b.stock)) && Number(b.stock) >= 0 && Number(b.stock) !== num(p.stock, 0)) {
     const next = Number(b.stock);
-    patch.stock = next;
-    insert('stockMoves', { item: p.name, productId: p.id, type: next > num(p.stock, 0) ? 'in' : 'out', delta: next - num(p.stock, 0), qty: Math.abs(next - num(p.stock, 0)), balance: next, reason: str(b.stockReason, 120) || 'Stock correction', ref: p.sku, by: staffName(req), at: new Date().toISOString() });
+    const curGst = p.gstStock != null ? Math.max(0, Math.floor(num(p.gstStock, 0))) : Math.max(0, Math.floor(num(p.stock, 0)));
+    const curNonGst = Math.max(0, Math.floor(num(p.nonGstStock, 0)));
+    const delta = next - num(p.stock, 0);
+    const nextGst = Math.max(0, curGst + delta);
+    const nextNonGst = curNonGst + delta < 0 ? Math.max(0, next - nextGst) : curNonGst;
+    patch.gstStock = nextGst;
+    patch.nonGstStock = nextNonGst;
+    patch.stock = nextGst + nextNonGst;
+    insert('stockMoves', { item: p.name, productId: p.id, type: delta > 0 ? 'in' : 'out', taxType: 'gst', delta, qty: Math.abs(delta), gstBalance: nextGst, nonGstBalance: nextNonGst, balance: patch.stock, reason: str(b.stockReason, 120) || 'Stock correction', ref: p.sku, by: staffName(req), at: new Date().toISOString() });
   }
   const updated = update('products', p.id, patch);
   logActivity('Product updated', updated.name, updated.sku, '', staffName(req));

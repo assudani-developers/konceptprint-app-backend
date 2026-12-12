@@ -418,6 +418,125 @@ test('Koncept App Backend Security, RBAC, Concurrency & Reliability Suite', { sk
     assert.equal(restore.status, 200);
   });
 
+  await t.test('5e. Dual inventory (With GST vs Without GST), separate bill series & matching stock deduction', async () => {
+    const JSON_AUTH = { ...AUTH, 'Content-Type': 'application/json' };
+    const prod = await (await fetch(`${BASE}/api/workspace/products`, {
+      method: 'POST',
+      headers: JSON_AUTH,
+      body: JSON.stringify({
+        name: 'Dual Pool Flask',
+        categoryId: 'cat-drinkware',
+        tiers: [{ min: 1, price: 500 }],
+        trackStock: true,
+        gstStock: 0,
+        nonGstStock: 0,
+      }),
+    })).json();
+    assert.equal(prod.gstStock, 0);
+    assert.equal(prod.nonGstStock, 0);
+
+    // Add 30 With-GST stock & 20 Without-GST stock
+    const addGst = await fetch(`${BASE}/api/workspace/stock-moves`, {
+      method: 'POST',
+      headers: JSON_AUTH,
+      body: JSON.stringify({ productId: prod.id, taxType: 'gst', mode: 'in', qty: 30, billNo: 'PUR-GST-1' }),
+    });
+    assert.equal(addGst.status, 201);
+    const addNonGst = await fetch(`${BASE}/api/workspace/stock-moves`, {
+      method: 'POST',
+      headers: JSON_AUTH,
+      body: JSON.stringify({ productId: prod.id, taxType: 'non_gst', mode: 'in', qty: 20, billNo: 'CASH-1' }),
+    });
+    assert.equal(addNonGst.status, 201);
+    const afterAdd = await addNonGst.json();
+    assert.equal(afterAdd.product.gstStock, 30);
+    assert.equal(afterAdd.product.nonGstStock, 20);
+    assert.equal(afterAdd.product.stock, 50);
+
+    // Configure independent series starts
+    const serRes = await fetch(`${BASE}/api/workspace/invoice-series`, {
+      method: 'PUT',
+      headers: JSON_AUTH,
+      body: JSON.stringify({
+        gstBillPrefix: 'KPG-',
+        gstBillNextNumber: 101,
+        nonGstBillPrefix: 'EST-',
+        nonGstBillNextNumber: 501,
+      }),
+    });
+    assert.equal(serRes.status, 200);
+    const serBody = await serRes.json();
+    assert.equal(serBody.nextGstBillNumber, 'KPG-0101');
+    assert.equal(serBody.nextNonGstBillNumber, 'EST-0501');
+
+    // Create With-GST bill for 8 pcs -> KPG-0101, deducts ONLY gstStock (30 -> 22, nonGst stays 20)
+    const gstBill = await (await fetch(`${BASE}/api/workspace/payments`, {
+      method: 'POST',
+      headers: JSON_AUTH,
+      body: JSON.stringify({
+        clientName: 'Tax Buyer Pvt Ltd',
+        billingMode: 'gst',
+        gstPct: 18,
+        items: [{ productId: prod.id, name: prod.name, qty: 8, unitPrice: 500 }],
+      }),
+    })).json();
+    assert.equal(gstBill.invoiceNumber, 'KPG-0101');
+    assert.equal(gstBill.billingMode, 'gst');
+    assert.equal(gstBill.taxAmount, 720);
+    assert.equal(gstBill.amount, 4720);
+
+    // Create Without-GST bill for 5 pcs -> EST-0501, GST = 0, deducts ONLY nonGstStock (20 -> 15, gst stays 22)
+    const nonGstBill = await (await fetch(`${BASE}/api/workspace/payments`, {
+      method: 'POST',
+      headers: JSON_AUTH,
+      body: JSON.stringify({
+        clientName: 'Cash Buyer',
+        billingMode: 'non_gst',
+        items: [{ productId: prod.id, name: prod.name, qty: 5, unitPrice: 500 }],
+      }),
+    })).json();
+    assert.equal(nonGstBill.invoiceNumber, 'EST-0501');
+    assert.equal(nonGstBill.billingMode, 'non_gst');
+    assert.equal(nonGstBill.taxAmount, 0);
+    assert.equal(nonGstBill.amount, 2500);
+
+    // Overselling Without-GST bucket (asking 18 > 15 left in nonGstStock even though 22 left in gstStock) must fail with 409!
+    const overNonGst = await fetch(`${BASE}/api/workspace/payments`, {
+      method: 'POST',
+      headers: JSON_AUTH,
+      body: JSON.stringify({
+        clientName: 'Cash Buyer Too Much',
+        billingMode: 'non_gst',
+        items: [{ productId: prod.id, name: prod.name, qty: 18, unitPrice: 500 }],
+      }),
+    });
+    assert.equal(overNonGst.status, 409);
+
+    const pList = await (await fetch(`${BASE}/api/workspace/products?q=Dual%20Pool%20Flask`, { headers: JSON_AUTH })).json();
+    assert.equal(pList[0].gstStock, 22);
+    assert.equal(pList[0].nonGstStock, 15);
+    assert.equal(pList[0].stock, 37);
+
+    // Next GST bill should auto-advance to KPG-0102
+    const gstBill2 = await (await fetch(`${BASE}/api/workspace/payments`, {
+      method: 'POST',
+      headers: JSON_AUTH,
+      body: JSON.stringify({ clientName: 'Second Tax Buyer', billingMode: 'gst', amount: 1180, taxAmount: 180 }),
+    })).json();
+    assert.equal(gstBill2.invoiceNumber, 'KPG-0102');
+
+    // Cancelling EST-0501 restores 5 pcs back to nonGstStock (15 -> 20)
+    const cancelRes = await fetch(`${BASE}/api/workspace/payments/${nonGstBill.id}`, {
+      method: 'PATCH',
+      headers: JSON_AUTH,
+      body: JSON.stringify({ status: 'cancelled' }),
+    });
+    assert.equal(cancelRes.status, 200);
+    const pAfterCancel = await (await fetch(`${BASE}/api/workspace/products?q=Dual%20Pool%20Flask`, { headers: JSON_AUTH })).json();
+    assert.equal(pAfterCancel[0].gstStock, 22);
+    assert.equal(pAfterCancel[0].nonGstStock, 20);
+  });
+
   await t.test('6. Auth rate limiting & gzip backup verification', async () => {
     let saw429 = false;
     for (let i = 0; i < 30; i++) {
