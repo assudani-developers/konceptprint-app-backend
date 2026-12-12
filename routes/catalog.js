@@ -44,7 +44,7 @@ r.get('/settings', async (_req, res) => {
   const cached = await cacheGet('api:settings');
   if (cached) return res.json(cached);
   const s = getSettings();
-  const keys = ['storeName', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'gstRate', 'freeShippingAbove', 'shippingFee', 'businessDiscount', 'resellerDiscount', 'bulkQuoteMin', 'retailEnabled', 'publicWebUrl', 'announcement', 'announcementCode', 'instagram', 'facebook', 'linkedin', 'gstin', 'stats', 'testimonials', 'upiId', 'bankDetails', 'storeState', 'codEnabled', 'codFee', 'codMaxOrder', 'shippingZones', 'prepaidDiscountPct', 'home', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated'];
+  const keys = ['storeName', 'workspaceName', 'workspaceInitials', 'brandColor', 'logoUrl', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'gstRate', 'freeShippingAbove', 'shippingFee', 'businessDiscount', 'resellerDiscount', 'bulkQuoteMin', 'retailEnabled', 'publicWebUrl', 'announcement', 'announcementCode', 'instagram', 'facebook', 'linkedin', 'gstin', 'stats', 'testimonials', 'upiId', 'bankDetails', 'storeState', 'codEnabled', 'codFee', 'codMaxOrder', 'shippingZones', 'prepaidDiscountPct', 'home', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated'];
   const out = Object.fromEntries(keys.map((k) => [k, s[k]]));
   await cacheSet('api:settings', out, 60);
   res.json(out);

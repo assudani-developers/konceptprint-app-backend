@@ -9,3 +9,5 @@ backups/
 .env*.local
 .DS_Store
 *.log
+.wwebjs_auth/
+.wwebjs_cache/

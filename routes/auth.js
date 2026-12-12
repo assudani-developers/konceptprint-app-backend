@@ -1,26 +1,79 @@
+import crypto from 'crypto';
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
-import { col, insert, update, findById, code } from '../lib/db.js';
+import { col, insert, update, remove, findById, code, getSettings } from '../lib/db.js';
 import { signToken, requireUser, publicUser, revokeRequestToken, readTokenFromReq, staffForToken, staffForEmail } from '../lib/auth.js';
 import { isTokenRevoked } from '../lib/infra/redisClient.js';
 import { rateLimit } from '../lib/rateLimit.js';
+import { send2faCodeEmail, sendEmail } from '../lib/mailer.js';
 
 const r = Router();
 const clean = (s) => (typeof s === 'string' ? s.trim() : '');
 const limiter = rateLimit({ tier: 'auth', windowMs: 15 * 60e3, max: 25, banAfterHits: 55, banSeconds: 900 });
+const otpLimiter = rateLimit({ tier: 'otp', windowMs: 15 * 60e3, max: 30, banAfterHits: 60, banSeconds: 900 });
+
+const hashOtp = (otp) => crypto.createHash('sha256').update(String(otp)).digest('hex');
+const otpEqual = (a, b) => {
+  const x = Buffer.from(String(a || ''), 'hex');
+  const y = Buffer.from(String(b || ''), 'hex');
+  return x.length === y.length && x.length > 0 && crypto.timingSafeEqual(x, y);
+};
+const maskEmail = (email) => {
+  const [u, d] = String(email || '').split('@');
+  if (!d) return email || '';
+  return `${u.slice(0, 2)}${u.length > 2 ? '•••' : ''}@${d}`;
+};
 
 // Adds the person's team role (if any) so the app knows whether to open the workspace.
 const withRole = (u) => {
   const pub = publicUser(u);
   const staff = staffForEmail(u.email, u);
-  return { ...pub, workspaceRole: staff?.role || null };
+  return { ...pub, twoFactorEnabled: !!u.twoFactorEnabled, workspaceRole: staff?.role || null };
 };
-const adminUser = (a) => ({ id: a.id, name: a.name, email: a.email, accountType: 'staff', wishlist: [], addresses: [], workspaceRole: a.role === 'owner' ? 'Owner' : (staffForEmail(a.email)?.role || 'Admin') });
+const adminUser = (a) => ({
+  id: a.id,
+  name: a.name,
+  email: a.email,
+  accountType: 'staff',
+  wishlist: [],
+  addresses: [],
+  twoFactorEnabled: !!a.twoFactorEnabled,
+  workspaceRole: a.role === 'owner' ? 'Owner' : (staffForEmail(a.email)?.role || 'Admin'),
+});
 
 const findLogin = (id) => {
   const v = clean(id).toLowerCase();
   return col('users').find((u) => u.email === v || (u.loginId && u.loginId.toLowerCase() === v));
 };
+
+async function start2faChallenge({ actorType, actor }) {
+  const otp = String(crypto.randomInt(100000, 1000000));
+  const challengeToken = crypto.randomBytes(20).toString('hex');
+  const expiresAt = Date.now() + 10 * 60e3;
+  // Prune expired challenges
+  for (const row of [...col('resets')]) {
+    if (row.kind === '2fa' && row.expiresAt < Date.now()) remove('resets', row.id);
+  }
+  insert('resets', {
+    kind: '2fa',
+    challengeToken,
+    actorType,
+    actorId: actor.id,
+    email: actor.email,
+    otpHash: hashOtp(otp),
+    attempts: 0,
+    expiresAt,
+  });
+  const mailRes = await send2faCodeEmail({ to: actor.email, name: actor.name, code: otp });
+  return {
+    requires2fa: true,
+    challengeToken,
+    emailMasked: maskEmail(actor.email),
+    expiresInSec: 600,
+    mailDelivered: !!mailRes.delivered,
+    ...(process.env.NODE_ENV === 'test' ? { testOtp: otp } : {}),
+  };
+}
 
 r.post('/register', limiter, (req, res) => {
   const name = clean(req.body.name);
@@ -39,6 +92,7 @@ r.post('/register', limiter, (req, res) => {
     company: accountType === 'business' ? company : '',
     gstin: accountType === 'business' ? clean(req.body.gstin).toUpperCase() : '',
     addresses: [], wishlist: [], tags: [], active: true,
+    twoFactorEnabled: req.body.twoFactorEnabled === true,
     passwordHash: bcrypt.hashSync(password, 10),
   });
   if (accountType === 'business') {
@@ -47,22 +101,150 @@ r.post('/register', limiter, (req, res) => {
   res.json({ token: signToken({ sub: user.id, role: 'customer' }), user: withRole(user) });
 });
 
-r.post('/login', limiter, (req, res) => {
-  const user = findLogin(req.body.email || req.body.loginId);
+r.post('/login', limiter, async (req, res) => {
+  const id = clean(req.body.email || req.body.loginId).toLowerCase();
+  const pw = req.body.password || '';
+  const user = findLogin(id);
+  const s = getSettings();
+
   if (!user) {
-    // Owner / admin accounts (same as the admin panel) can open the workspace too.
-    const id = clean(req.body.email || req.body.loginId).toLowerCase();
     const a = col('admins').find((x) => String(x.email || '').toLowerCase() === id);
-    if (a && a.passwordHash && bcrypt.compareSync(req.body.password || '', a.passwordHash)) {
+    if (a && a.passwordHash && bcrypt.compareSync(pw, a.passwordHash)) {
       if (a.active === false) return res.status(403).json({ error: 'This account is disabled.' });
+      if (a.twoFactorEnabled === true || s.requireTwoFactor === true) {
+        return res.json(await start2faChallenge({ actorType: 'admin', actor: a }));
+      }
       return res.json({ token: signToken({ sub: a.id, role: 'staff' }), user: adminUser(a) });
     }
     return res.status(401).json({ error: 'Incorrect email / login ID or password.' });
   }
-  if (!bcrypt.compareSync(req.body.password || '', user.passwordHash)) return res.status(401).json({ error: 'Incorrect email / login ID or password.' });
+
+  if (!bcrypt.compareSync(pw, user.passwordHash)) return res.status(401).json({ error: 'Incorrect email / login ID or password.' });
   if (user.active === false) return res.status(403).json({ error: 'This account is disabled. Please contact us.' });
+
+  const needs2fa = user.twoFactorEnabled === true || (s.requireTwoFactor === true && !!user.email);
+  if (needs2fa) {
+    return res.json(await start2faChallenge({ actorType: 'user', actor: user }));
+  }
+
   update('users', user.id, { lastLoginAt: new Date().toISOString() });
   res.json({ token: signToken({ sub: user.id, role: 'customer' }), user: withRole(user) });
+});
+
+r.post('/verify-2fa', otpLimiter, (req, res) => {
+  const challengeToken = clean(req.body.challengeToken);
+  const otp = clean(req.body.code || req.body.otp).replace(/\s+/g, '');
+  if (!challengeToken || !/^\d{6}$/.test(otp)) {
+    return res.status(400).json({ error: 'Enter the 6-digit verification code sent to your email.' });
+  }
+  const ch = col('resets').find((x) => x.kind === '2fa' && x.challengeToken === challengeToken);
+  if (!ch || ch.expiresAt < Date.now()) {
+    if (ch) remove('resets', ch.id);
+    return res.status(400).json({ error: 'Verification code expired. Please sign in again.' });
+  }
+  if ((ch.attempts || 0) >= 5) {
+    remove('resets', ch.id);
+    return res.status(429).json({ error: 'Too many invalid attempts. Please sign in again.' });
+  }
+  if (!otpEqual(hashOtp(otp), ch.otpHash)) {
+    update('resets', ch.id, { attempts: (ch.attempts || 0) + 1 });
+    return res.status(401).json({ error: 'Invalid verification code.' });
+  }
+  remove('resets', ch.id);
+
+  if (ch.actorType === 'admin') {
+    const a = col('admins').find((x) => x.id === ch.actorId && x.active !== false);
+    if (!a) return res.status(403).json({ error: 'Account unavailable.' });
+    return res.json({ token: signToken({ sub: a.id, role: 'staff' }), user: adminUser(a) });
+  }
+  const u = findById('users', ch.actorId);
+  if (!u || u.active === false) return res.status(403).json({ error: 'Account unavailable.' });
+  update('users', u.id, { lastLoginAt: new Date().toISOString() });
+  res.json({ token: signToken({ sub: u.id, role: 'customer' }), user: withRole(u) });
+});
+
+r.post('/resend-2fa', otpLimiter, async (req, res) => {
+  const challengeToken = clean(req.body.challengeToken);
+  const ch = col('resets').find((x) => x.kind === '2fa' && x.challengeToken === challengeToken);
+  if (!ch) return res.status(404).json({ error: 'Session expired. Please sign in again.' });
+  const otp = String(crypto.randomInt(100000, 1000000));
+  update('resets', ch.id, { otpHash: hashOtp(otp), attempts: 0, expiresAt: Date.now() + 10 * 60e3 });
+  const actor = ch.actorType === 'admin' ? col('admins').find((x) => x.id === ch.actorId) : findById('users', ch.actorId);
+  const mailRes = await send2faCodeEmail({ to: ch.email, name: actor?.name || '', code: otp });
+  res.json({
+    ok: true,
+    emailMasked: maskEmail(ch.email),
+    mailDelivered: !!mailRes.delivered,
+    ...(process.env.NODE_ENV === 'test' ? { testOtp: otp } : {}),
+  });
+});
+
+r.put('/2fa', async (req, res) => {
+  const t = readTokenFromReq(req);
+  if (!t || (await isTokenRevoked(t.jti))) return res.status(401).json({ error: 'Please log in to continue.' });
+  const enabled = !!req.body.enabled;
+  if (t.role === 'staff') {
+    const a = col('admins').find((x) => x.id === t.sub && x.active !== false);
+    if (!a) return res.status(401).json({ error: 'Please log in to continue.' });
+    a.twoFactorEnabled = enabled;
+    const upd = update('admins', a.id, { twoFactorEnabled: enabled }) || a;
+    return res.json({ ok: true, twoFactorEnabled: enabled, user: adminUser(upd) });
+  }
+  const u = findById('users', t.sub);
+  if (!u || u.active === false) return res.status(401).json({ error: 'Please log in to continue.' });
+  const upd = update('users', u.id, { twoFactorEnabled: enabled });
+  return res.json({ ok: true, twoFactorEnabled: enabled, user: withRole(upd) });
+});
+
+r.post('/forgot-password', otpLimiter, async (req, res) => {
+  const email = clean(req.body.email).toLowerCase();
+  if (!/^\S+@\S+\.\S+$/.test(email)) return res.status(400).json({ error: 'Enter a valid email address.' });
+  const u = findLogin(email);
+  const a = !u ? col('admins').find((x) => String(x.email || '').toLowerCase() === email) : null;
+  const actor = u || a;
+  let mailDelivered = false;
+  let testOtp;
+  if (actor) {
+    const otp = String(crypto.randomInt(100000, 1000000));
+    insert('resets', {
+      kind: 'reset',
+      email,
+      actorType: u ? 'user' : 'admin',
+      actorId: actor.id,
+      otpHash: hashOtp(otp),
+      attempts: 0,
+      expiresAt: Date.now() + 15 * 60e3,
+    });
+    const m = await sendEmail({
+      to: email,
+      subject: `${otp} — Koncept Print password reset`,
+      text: `Use code ${otp} within 15 minutes to reset your Koncept Print password.`,
+    });
+    mailDelivered = !!m.delivered;
+    if (process.env.NODE_ENV === 'test') testOtp = otp;
+  }
+  res.json({ ok: true, message: 'If an account matches this email, a 6-digit reset code has been sent.', mailDelivered, ...(testOtp ? { testOtp } : {}) });
+});
+
+r.post('/reset-password', otpLimiter, (req, res) => {
+  const email = clean(req.body.email).toLowerCase();
+  const otp = clean(req.body.code || req.body.otp);
+  const pw = req.body.password || '';
+  if (!email || !/^\d{6}$/.test(otp) || pw.length < 6) return res.status(400).json({ error: 'Email, 6-digit code, and 6+ char password are required.' });
+  const row = col('resets').find((x) => x.kind === 'reset' && x.email === email);
+  if (!row || row.expiresAt < Date.now() || (row.attempts || 0) >= 5) {
+    if (row) remove('resets', row.id);
+    return res.status(400).json({ error: 'Reset code expired or invalid. Request a new code.' });
+  }
+  if (!otpEqual(hashOtp(otp), row.otpHash)) {
+    update('resets', row.id, { attempts: (row.attempts || 0) + 1 });
+    return res.status(401).json({ error: 'Invalid reset code.' });
+  }
+  remove('resets', row.id);
+  const hash = bcrypt.hashSync(pw, 10);
+  if (row.actorType === 'admin') update('admins', row.actorId, { passwordHash: hash });
+  else update('users', row.actorId, { passwordHash: hash });
+  res.json({ ok: true });
 });
 
 r.get('/me', async (req, res) => {

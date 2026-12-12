@@ -176,6 +176,102 @@ test('Koncept App Backend Security, RBAC, Concurrency & Reliability Suite', { sk
     assert.equal(poMoves.length, 1);
   });
 
+  await t.test('5b. Email 2FA toggle, OTP challenge/verification, WhatsApp Web QR status & Bulk Sheet + Free OCR parser', async () => {
+    // 1. Register user, enable 2FA manually, verify OTP challenge -> verified JWT, then disable 2FA
+    const reg = await (await fetch(`${BASE}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: '2FA Tester', email: `twofa${testRunId}@example.com`, password: 'Password@123' }),
+    })).json();
+    assert.ok(reg.token);
+
+    const enabled = await (await fetch(`${BASE}/api/auth/2fa`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${reg.token}` },
+      body: JSON.stringify({ enabled: true }),
+    })).json();
+    assert.equal(enabled.twoFactorEnabled, true);
+
+    const loginChallenge = await (await fetch(`${BASE}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: `twofa${testRunId}@example.com`, password: 'Password@123' }),
+    })).json();
+    assert.equal(loginChallenge.requires2fa, true);
+    assert.ok(loginChallenge.challengeToken);
+    assert.match(String(loginChallenge.testOtp || ''), /^\d{6}$/);
+
+    const verified = await (await fetch(`${BASE}/api/auth/verify-2fa`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ challengeToken: loginChallenge.challengeToken, code: loginChallenge.testOtp }),
+    })).json();
+    assert.ok(verified.token);
+    assert.equal(verified.user.twoFactorEnabled, true);
+
+    const disabled = await (await fetch(`${BASE}/api/auth/2fa`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${verified.token}` },
+      body: JSON.stringify({ enabled: false }),
+    })).json();
+    assert.equal(disabled.twoFactorEnabled, false);
+
+    // 2. WhatsApp Web Puppeteer status & Quick Templates
+    const waStatus = await (await fetch(`${BASE}/api/wa/web/status`, { headers: AUTH })).json();
+    assert.equal(typeof waStatus.hasChrome, 'boolean');
+    assert.equal(typeof waStatus.status, 'string');
+
+    const tpl = await (await fetch(`${BASE}/api/wa/templates`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...AUTH },
+      body: JSON.stringify({ name: 'test_promo', category: 'MARKETING', body: 'Hello {{name}}, new kits arrived!' }),
+    })).json();
+    assert.equal(tpl.name, 'test_promo');
+
+    // 3. Sheet view bulk update (PUT /api/workspace/products/bulk)
+    const cats = await (await fetch(`${BASE}/api/categories`)).json();
+    const catId = cats[0].id;
+    const bulkRes = await (await fetch(`${BASE}/api/workspace/products/bulk`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', ...AUTH },
+      body: JSON.stringify({
+        rows: [
+          { sku: `SHEET-${testRunId}`, name: 'Sheet Created Tumbler', categoryId: catId, minQty: 50, basePrice: 275, stock: 120, lowStock: 20, active: true },
+        ],
+      }),
+    })).json();
+    assert.equal(bulkRes.ok, true);
+    assert.equal(bulkRes.createdCount, 1);
+
+    const createdSheetProd = bulkRes.products[0];
+    const bulkEditRes = await (await fetch(`${BASE}/api/workspace/products/bulk`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', ...AUTH },
+      body: JSON.stringify({
+        rows: [
+          { id: createdSheetProd.id, name: 'Sheet Updated Tumbler', basePrice: 299, stock: 140 },
+        ],
+      }),
+    })).json();
+    assert.equal(bulkEditRes.ok, true);
+    assert.equal(bulkEditRes.updatedCount, 1);
+    assert.equal(bulkEditRes.products[0].name, 'Sheet Updated Tumbler');
+
+    // 4. Free local OCR catalogue extraction heuristic check
+    const { extractCatalogItems } = await import('../lib/catalogueOcr.js');
+    const parsed = extractCatalogItems(
+      'KP-201 Matte Vacuum Bottle 500ml MOQ 50 Rs. 340\nCeramic Printed Mug 11oz | Qty 100 | ₹95\nPage 1\n',
+      cats,
+      catId
+    );
+    assert.equal(parsed.length, 2);
+    assert.equal(parsed[0].sku, 'KP-201');
+    assert.equal(parsed[0].minQty, 50);
+    assert.equal(parsed[0].unitPrice, 340);
+    assert.equal(parsed[1].minQty, 100);
+    assert.equal(parsed[1].unitPrice, 95);
+  });
+
   await t.test('6. Auth rate limiting & gzip backup verification', async () => {
     let saw429 = false;
     for (let i = 0; i < 30; i++) {

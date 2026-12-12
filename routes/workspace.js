@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import multer from 'multer';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import {
@@ -8,9 +9,15 @@ import {
 } from '../lib/db.js';
 import { withMeta } from './catalog.js';
 import { linkProductsFor } from '../lib/cataloguePage.js';
+import { parseCatalogueUpload } from '../lib/catalogueOcr.js';
 import { optionalUser, requireManager, canSeeCosts, WORKSPACE_ROLES } from '../lib/auth.js';
 import { emitRealtime } from '../lib/infra/realtime.js';
 import { runJsonBackup } from '../lib/infra/backup.js';
+
+const ocrUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 15 * 1024 * 1024 },
+});
 
 const r = Router();
 const str = (v, n = 400) => String(v ?? '').trim().slice(0, n);
@@ -165,7 +172,7 @@ export function buildNewProduct(body, categories = col('categories'), products =
   };
 }
 
-// Showkase-style product details: tax, packing, branding, samples, sourcing, internal notes, visibility.
+// Extended product specifications: tax, packing, branding, samples, sourcing, internal notes, visibility.
 const BRANDING_DEFAULT = ['Laser engraving', 'UV print', 'Screen print', 'Pad print', 'Embroidery', 'Sublimation', 'DTF print', 'Digital print', 'Embossing', 'Debossing'];
 export function productExtras(b = {}, { canSeeCosts: managers = true } = {}) {
   const out = {};
@@ -254,6 +261,12 @@ function settingsPayload(s) {
     watermarkPhotos: !!s.watermarkPhotos,
     clientMockups: !!s.clientMockups,
     designersSeeContact: !!s.designersSeeContact,
+    requireTwoFactor: !!s.requireTwoFactor,
+    smtpHost: s.smtpHost || '',
+    smtpPort: s.smtpPort ?? 587,
+    smtpUser: s.smtpUser || '',
+    smtpFrom: s.smtpFrom || '',
+    hasSmtpPass: Boolean(s.smtpPass),
   };
 }
 
@@ -837,6 +850,144 @@ r.post('/products/import', optionalUser, (req, res) => {
   res.status(201).json({ products: created.map((product) => withMeta(product, req.user)), count: created.length });
 });
 
+r.put('/products/bulk', optionalUser, (req, res) => {
+  const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
+  if (!rows.length) return res.status(400).json({ error: 'Send at least one product row to save.' });
+  if (rows.length > 250) return res.status(400).json({ error: 'A single sheet save can update at most 250 products.' });
+
+  const managers = canSeeCosts(req.staff);
+  const categories = col('categories');
+  const existing = col('products');
+  const updatedList = [];
+  const createdList = [];
+  const actor = req.staff?.name || req.user?.name || 'Workspace owner';
+
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i] || {};
+    const line = i + 1;
+    const name = str(row.name, 160);
+    if (!name) return res.status(400).json({ error: `Row ${line}: Product name is required.` });
+
+    const id = str(row.id, 80);
+    if (!id) {
+      const catId = str(row.categoryId, 80) || categories.find((c) => c.active !== false)?.id || '';
+      const minQty = Math.max(1, Math.floor(num(row.minQty, 1)));
+      const price = Math.max(0, num(row.basePrice ?? row.price, 0));
+      const newRes = buildNewProduct({
+        name,
+        categoryId: catId,
+        sku: str(row.sku, 60),
+        short: str(row.short, 240),
+        unitLabel: str(row.unitLabel, 20) || 'pcs',
+        stock: Math.max(0, Math.floor(num(row.stock, 0))),
+        lowStock: Math.max(0, Math.floor(num(row.lowStock, 0))),
+        trackStock: row.trackStock !== false && num(row.stock, 0) > 0,
+        active: row.active !== false,
+        tiers: [{ min: minQty, price }],
+      }, categories, [...existing, ...createdList.map((x) => x)]);
+      if (newRes.error) return res.status(400).json({ error: `Row ${line}: ${newRes.error}` });
+      const created = insert('products', newRes.product);
+      createdList.push(created);
+      continue;
+    }
+
+    const current = findById('products', id);
+    if (!current) return res.status(404).json({ error: `Row ${line}: Product "${id}" was not found.` });
+    const patch = { name };
+    if (row.sku != null) {
+      const nextSku = str(row.sku, 60);
+      if (nextSku && existing.some((x) => x.id !== id && String(x.sku || '').toLowerCase() === nextSku.toLowerCase())) {
+        return res.status(409).json({ error: `Row ${line}: SKU "${nextSku}" is already in use.` });
+      }
+      if (nextSku) patch.sku = nextSku;
+    }
+    if (row.categoryId != null) {
+      if (!categories.some((c) => c.id === row.categoryId)) {
+        return res.status(400).json({ error: `Row ${line}: Pick a valid category.` });
+      }
+      patch.categoryId = row.categoryId;
+    }
+    if (row.unitLabel != null && str(row.unitLabel, 20)) patch.unitLabel = str(row.unitLabel, 20);
+    if (row.active != null) patch.active = !!row.active;
+    if (row.lowStock != null) patch.lowStock = Math.max(0, Math.floor(num(row.lowStock, 0)));
+
+    const minQty = row.minQty != null ? Math.max(1, Math.floor(num(row.minQty, 1))) : null;
+    const basePrice = row.basePrice != null ? Math.max(0, num(row.basePrice, 0)) : null;
+    if (minQty != null || basePrice != null) {
+      const existingTiers = [...(current.tiers || [])].sort((a, b) => a.min - b.min);
+      const restTiers = existingTiers.slice(1).filter((t) => t.min > (minQty ?? existingTiers[0]?.min ?? 1));
+      const firstTier = {
+        min: minQty ?? existingTiers[0]?.min ?? 1,
+        price: basePrice ?? existingTiers[0]?.price ?? 0,
+      };
+      patch.tiers = [firstTier, ...restTiers];
+      patch.quantities = patch.tiers.map((t) => t.min);
+    }
+
+    if (row.stock != null) {
+      const nextStock = Math.max(0, Math.floor(num(row.stock, 0)));
+      if (nextStock !== num(current.stock, 0)) {
+        patch.stock = nextStock;
+        patch.trackStock = true;
+        insert('stockMoves', {
+          item: name,
+          productId: current.id,
+          type: nextStock > num(current.stock, 0) ? 'in' : 'out',
+          delta: nextStock - num(current.stock, 0),
+          qty: Math.abs(nextStock - num(current.stock, 0)),
+          balance: nextStock,
+          reason: 'Sheet view update',
+          ref: patch.sku || current.sku,
+          by: actor,
+          at: new Date().toISOString(),
+        });
+      }
+    }
+
+    const updated = update('products', id, patch);
+    updatedList.push(updated);
+  }
+
+  logActivity('Sheet updated', `${updatedList.length} updated, ${createdList.length} added`, '', '', actor);
+  emitRealtime('products:updated', { count: updatedList.length + createdList.length });
+  res.json({
+    ok: true,
+    updatedCount: updatedList.length,
+    createdCount: createdList.length,
+    products: [...createdList, ...updatedList].map((p) => workspaceProduct(p, managers)),
+  });
+});
+
+r.post('/products/ocr-parse', (req, res, next) => {
+  ocrUpload.single('file')(req, res, async (uploadErr) => {
+    if (uploadErr) {
+      return res.status(400).json({ error: uploadErr.message || 'File upload failed.' });
+    }
+    try {
+      if (!req.file?.buffer) {
+        return res.status(400).json({ error: 'Upload a PDF or catalogue image (PNG, JPG, WEBP).' });
+      }
+      const categories = col('categories');
+      const result = await parseCatalogueUpload({
+        buffer: req.file.buffer,
+        filename: req.file.originalname,
+        categories,
+        fallbackCategoryId: str(req.body?.categoryId, 80),
+      });
+      if (result.error) return res.status(400).json({ error: result.error });
+      res.json({
+        ok: true,
+        method: result.method,
+        rawText: result.rawText,
+        items: result.items,
+        count: result.items.length,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+});
+
 // ---- Gift Boxes ----
 r.get('/gift-boxes', (_req, res) => res.json(col('giftBoxes')));
 r.post('/gift-boxes', (req, res) => {
@@ -1123,17 +1274,20 @@ r.patch('/team/:id', ownerOrAdmin, (req, res) => {
 // ---- Workspace Settings (all tabs + Retail ON/OFF) ----
 r.put('/settings', ownerOrAdmin, (req, res) => {
   const patch = {};
-  const strKeys = ['workspaceName', 'workspaceInitials', 'brandColor', 'logoUrl', 'publicWebUrl', 'storeName', 'contactPerson', 'whatsapp', 'email', 'gstin', 'address', 'country', 'currency', 'numberStyle', 'taxLabel', 'taxName', 'quoteTerms', 'bankDetails', 'upiId', 'invoiceTerms'];
+  const strKeys = ['workspaceName', 'workspaceInitials', 'brandColor', 'logoUrl', 'publicWebUrl', 'storeName', 'contactPerson', 'whatsapp', 'email', 'gstin', 'address', 'country', 'currency', 'numberStyle', 'taxLabel', 'taxName', 'quoteTerms', 'bankDetails', 'upiId', 'invoiceTerms', 'smtpHost', 'smtpUser', 'smtpFrom'];
   for (const k of strKeys) {
     if (req.body[k] != null) patch[k] = str(req.body[k], k === 'quoteTerms' || k === 'bankDetails' || k === 'invoiceTerms' ? 1200 : 200);
+  }
+  if (req.body.smtpPass != null && !String(req.body.smtpPass).includes('••••')) {
+    patch.smtpPass = str(req.body.smtpPass, 200);
   }
   if (patch.workspaceInitials) patch.workspaceInitials = patch.workspaceInitials.toUpperCase().slice(0, 4);
   if (patch.gstin) patch.gstin = patch.gstin.toUpperCase();
 
-  for (const k of ['retailEnabled', 'cgstSgst', 'roundOff', 'trackStock', 'productionTracking', 'combineVariantsForSlabs', 'watermarkPhotos', 'clientMockups', 'designersSeeContact']) {
+  for (const k of ['retailEnabled', 'cgstSgst', 'roundOff', 'trackStock', 'productionTracking', 'combineVariantsForSlabs', 'watermarkPhotos', 'clientMockups', 'designersSeeContact', 'requireTwoFactor']) {
     if (typeof req.body[k] === 'boolean') patch[k] = req.body[k];
   }
-  for (const k of ['businessDiscount', 'resellerDiscount', 'gstRate', 'quoteValidityDays', 'samplePickupDays', 'sampleOverdueDays', 'paymentDueDays']) {
+  for (const k of ['businessDiscount', 'resellerDiscount', 'gstRate', 'quoteValidityDays', 'samplePickupDays', 'sampleOverdueDays', 'paymentDueDays', 'smtpPort']) {
     if (req.body[k] != null) patch[k] = num(req.body[k], 0);
   }
   if (Array.isArray(req.body.variantOptions)) patch.variantOptions = req.body.variantOptions.slice(0, 20);
