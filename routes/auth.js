@@ -33,6 +33,7 @@ const withRole = (u) => {
 const adminUser = (a) => ({
   id: a.id,
   name: a.name,
+  loginId: a.loginId || '',
   email: a.email,
   accountType: 'staff',
   wishlist: [],
@@ -43,7 +44,13 @@ const adminUser = (a) => ({
 
 const findLogin = (id) => {
   const v = clean(id).toLowerCase();
-  return col('users').find((u) => u.email === v || (u.loginId && u.loginId.toLowerCase() === v));
+  return col('users').find((u) => String(u.email || '').toLowerCase() === v || (u.loginId && String(u.loginId).toLowerCase() === v));
+};
+
+const findAdminLogin = (id) => {
+  const v = clean(id).toLowerCase();
+  if (!v) return null;
+  return col('admins').find((x) => String(x.email || '').toLowerCase() === v || (x.loginId && String(x.loginId).toLowerCase() === v));
 };
 
 async function start2faChallenge({ actorType, actor }) {
@@ -108,7 +115,7 @@ r.post('/login', limiter, async (req, res) => {
   const s = getSettings();
 
   if (!user) {
-    const a = col('admins').find((x) => String(x.email || '').toLowerCase() === id);
+    const a = findAdminLogin(id);
     if (a && a.passwordHash && bcrypt.compareSync(pw, a.passwordHash)) {
       if (a.active === false) return res.status(403).json({ error: 'This account is disabled.' });
       if (a.twoFactorEnabled === true || s.requireTwoFactor === true) {
@@ -196,19 +203,99 @@ r.put('/2fa', async (req, res) => {
   return res.json({ ok: true, twoFactorEnabled: enabled, user: withRole(upd) });
 });
 
+r.put('/credentials', async (req, res) => {
+  const t = readTokenFromReq(req);
+  if (!t || (await isTokenRevoked(t.jti))) return res.status(401).json({ error: 'Please log in to continue.' });
+
+  const currentPassword = typeof req.body.currentPassword === 'string' ? req.body.currentPassword : '';
+  const isAdmin = t.role === 'staff';
+  const actor = isAdmin
+    ? col('admins').find((x) => x.id === t.sub && x.active !== false)
+    : findById('users', t.sub);
+  if (!actor || (!isAdmin && actor.active === false)) {
+    return res.status(401).json({ error: 'Please log in to continue.' });
+  }
+  if (!currentPassword || !bcrypt.compareSync(currentPassword, actor.passwordHash)) {
+    return res.status(401).json({ error: 'Current password is incorrect.' });
+  }
+
+  const patch = { credentialsEdited: true, updatedAt: new Date().toISOString() };
+  if ('name' in req.body) {
+    const name = clean(req.body.name);
+    if (!name) return res.status(400).json({ error: 'Name cannot be empty.' });
+    patch.name = name;
+  }
+
+  const allActors = [...col('admins'), ...col('users')].filter((x) => x.id !== actor.id);
+
+  if ('loginId' in req.body) {
+    const loginId = clean(req.body.loginId).toLowerCase();
+    if (!/^[a-z0-9._-]{3,40}$/.test(loginId)) {
+      return res.status(400).json({ error: 'Login ID must be 3-40 characters (letters, numbers, ., _, -).' });
+    }
+    const taken = allActors.some((x) =>
+      String(x.loginId || '').toLowerCase() === loginId || String(x.email || '').toLowerCase() === loginId,
+    );
+    if (taken) return res.status(409).json({ error: 'This Login ID is already in use.' });
+    patch.loginId = loginId;
+  }
+
+  const oldEmail = String(actor.email || '').toLowerCase();
+  if ('email' in req.body) {
+    const email = clean(req.body.email).toLowerCase();
+    if (!/^\S+@\S+\.\S+$/.test(email)) {
+      return res.status(400).json({ error: 'Enter a valid email address.' });
+    }
+    const taken = allActors.some((x) =>
+      String(x.email || '').toLowerCase() === email || String(x.loginId || '').toLowerCase() === email,
+    );
+    if (taken) return res.status(409).json({ error: 'This email is already in use.' });
+    patch.email = email;
+  }
+
+  if (typeof req.body.newPassword === 'string' && req.body.newPassword.length > 0) {
+    if (req.body.newPassword.length < 6) {
+      return res.status(400).json({ error: 'New password must be at least 6 characters.' });
+    }
+    patch.passwordHash = bcrypt.hashSync(req.body.newPassword, 10);
+  }
+
+  if (isAdmin) {
+    const upd = update('admins', actor.id, patch) || { ...actor, ...patch };
+    if (patch.email || patch.name) {
+      for (const m of col('team')) {
+        if (String(m.email || '').toLowerCase() === oldEmail) {
+          update('team', m.id, {
+            ...(patch.email ? { email: patch.email } : {}),
+            ...(patch.name ? { name: patch.name } : {}),
+          });
+        }
+      }
+    }
+    return res.json({ ok: true, user: adminUser(upd) });
+  }
+
+  const upd = update('users', actor.id, patch);
+  return res.json({ ok: true, user: withRole(upd) });
+});
+
 r.post('/forgot-password', otpLimiter, async (req, res) => {
-  const email = clean(req.body.email).toLowerCase();
-  if (!/^\S+@\S+\.\S+$/.test(email)) return res.status(400).json({ error: 'Enter a valid email address.' });
-  const u = findLogin(email);
-  const a = !u ? col('admins').find((x) => String(x.email || '').toLowerCase() === email) : null;
+  const id = clean(req.body.email || req.body.loginId).toLowerCase();
+  if (!id || (id.includes('@') ? !/^\S+@\S+\.\S+$/.test(id) : !/^[a-z0-9._-]{3,64}$/.test(id))) {
+    return res.status(400).json({ error: 'Enter a valid email address or Login ID.' });
+  }
+  const u = findLogin(id);
+  const a = !u ? findAdminLogin(id) : null;
   const actor = u || a;
+  const targetEmail = String(actor?.email || id).toLowerCase();
   let mailDelivered = false;
   let testOtp;
-  if (actor) {
+  if (actor && /^\S+@\S+\.\S+$/.test(targetEmail)) {
     const otp = String(crypto.randomInt(100000, 1000000));
     insert('resets', {
       kind: 'reset',
-      email,
+      email: targetEmail,
+      loginId: actor.loginId || '',
       actorType: u ? 'user' : 'admin',
       actorId: actor.id,
       otpHash: hashOtp(otp),
@@ -216,22 +303,28 @@ r.post('/forgot-password', otpLimiter, async (req, res) => {
       expiresAt: Date.now() + 15 * 60e3,
     });
     const m = await sendEmail({
-      to: email,
+      to: targetEmail,
       subject: `${otp} — Koncept Print password reset`,
       text: `Use code ${otp} within 15 minutes to reset your Koncept Print password.`,
     });
     mailDelivered = !!m.delivered;
     if (process.env.NODE_ENV === 'test') testOtp = otp;
   }
-  res.json({ ok: true, message: 'If an account matches this email, a 6-digit reset code has been sent.', mailDelivered, ...(testOtp ? { testOtp } : {}) });
+  res.json({
+    ok: true,
+    emailMasked: actor?.email ? maskEmail(actor.email) : undefined,
+    message: 'If an account matches this email or Login ID, a 6-digit reset code has been sent.',
+    mailDelivered,
+    ...(testOtp ? { testOtp } : {}),
+  });
 });
 
 r.post('/reset-password', otpLimiter, (req, res) => {
-  const email = clean(req.body.email).toLowerCase();
+  const id = clean(req.body.email || req.body.loginId).toLowerCase();
   const otp = clean(req.body.code || req.body.otp);
   const pw = req.body.password || '';
-  if (!email || !/^\d{6}$/.test(otp) || pw.length < 6) return res.status(400).json({ error: 'Email, 6-digit code, and 6+ char password are required.' });
-  const row = col('resets').find((x) => x.kind === 'reset' && x.email === email);
+  if (!id || !/^\d{6}$/.test(otp) || pw.length < 6) return res.status(400).json({ error: 'Email or Login ID, 6-digit code, and 6+ char password are required.' });
+  const row = col('resets').find((x) => x.kind === 'reset' && (x.email === id || (x.loginId && x.loginId.toLowerCase() === id)));
   if (!row || row.expiresAt < Date.now() || (row.attempts || 0) >= 5) {
     if (row) remove('resets', row.id);
     return res.status(400).json({ error: 'Reset code expired or invalid. Request a new code.' });

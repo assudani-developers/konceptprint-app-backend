@@ -335,6 +335,89 @@ test('Koncept App Backend Security, RBAC, Concurrency & Reliability Suite', { sk
     });
   });
 
+  await t.test('5d. Dual owner Login IDs & in-app editable credentials', async () => {
+    const kRes = await fetch(`${BASE}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ loginId: 'konceptstudio', password: 'Admin@123' }),
+    });
+    assert.equal(kRes.status, 200);
+    const kBody = await kRes.json();
+    assert.equal(kBody.user.loginId, 'konceptstudio');
+    assert.equal(kBody.user.workspaceRole, 'Owner');
+
+    const pRes = await fetch(`${BASE}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'piyushassudani', password: '9413879444' }),
+    });
+    assert.equal(pRes.status, 200);
+    const pBody = await pRes.json();
+    assert.equal(pBody.user.loginId, 'piyushassudani');
+    assert.equal(pBody.user.workspaceRole, 'Owner');
+
+    const pAuth = { 'Content-Type': 'application/json', Authorization: `Bearer ${pBody.token}` };
+
+    const wrongCur = await fetch(`${BASE}/api/auth/credentials`, {
+      method: 'PUT',
+      headers: pAuth,
+      body: JSON.stringify({ loginId: 'piyush_new', currentPassword: 'wrongpass', newPassword: 'NewPass@99' }),
+    });
+    assert.equal(wrongCur.status, 401);
+
+    const dupId = await fetch(`${BASE}/api/auth/credentials`, {
+      method: 'PUT',
+      headers: pAuth,
+      body: JSON.stringify({ loginId: 'konceptstudio', currentPassword: '9413879444' }),
+    });
+    assert.equal(dupId.status, 409);
+
+    const upd = await fetch(`${BASE}/api/auth/credentials`, {
+      method: 'PUT',
+      headers: pAuth,
+      body: JSON.stringify({
+        name: 'Piyush Owner',
+        loginId: 'piyush_new',
+        email: 'piyush.updated@konceptprint.in',
+        currentPassword: '9413879444',
+        newPassword: 'Updated@9413',
+      }),
+    });
+    assert.equal(upd.status, 200);
+    const updBody = await upd.json();
+    assert.equal(updBody.user.loginId, 'piyush_new');
+    assert.equal(updBody.user.email, 'piyush.updated@konceptprint.in');
+
+    const oldLogin = await fetch(`${BASE}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ loginId: 'piyushassudani', password: '9413879444' }),
+    });
+    assert.equal(oldLogin.status, 401);
+
+    const newLogin = await fetch(`${BASE}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ loginId: 'piyush_new', password: 'Updated@9413' }),
+    });
+    assert.equal(newLogin.status, 200);
+    const newBody = await newLogin.json();
+    assert.equal(newBody.user.loginId, 'piyush_new');
+
+    const restore = await fetch(`${BASE}/api/auth/credentials`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${newBody.token}` },
+      body: JSON.stringify({
+        name: 'Piyush Assudani',
+        loginId: 'piyushassudani',
+        email: 'piyushassudani96@gmail.com',
+        currentPassword: 'Updated@9413',
+        newPassword: '9413879444',
+      }),
+    });
+    assert.equal(restore.status, 200);
+  });
+
   await t.test('6. Auth rate limiting & gzip backup verification', async () => {
     let saw429 = false;
     for (let i = 0; i < 30; i++) {
