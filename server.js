@@ -11,7 +11,7 @@ import {
   sanitizeRequestMiddleware,
   securityHeadersMiddleware,
 } from './lib/infra/security.js';
-import { closeRedis, createSmartRateLimiter, isRedisReady } from './lib/infra/redisClient.js';
+import { closeRedis, createSmartRateLimiter, getQueueStats, isRedisReady } from './lib/infra/redisClient.js';
 import { initRealtime } from './lib/infra/realtime.js';
 import { runJsonBackup } from './lib/infra/backup.js';
 import authRoutes from './routes/auth.js';
@@ -43,7 +43,8 @@ export const errorTracker = createErrorTracker({
   },
 });
 
-app.set('trust proxy', 1);
+app.disable('x-powered-by');
+app.set('trust proxy', 'loopback');
 app.use(securityHeadersMiddleware());
 app.use(corsMiddleware());
 app.use(express.json({ limit: '2mb' }));
@@ -85,13 +86,14 @@ app.get('/api/health', async (_req, res) => {
     mongodb: dbDriver === 'mongodb' ? dbOk : false,
     postgres: dbDriver === 'postgres' ? dbOk : false,
     redis: isRedisReady(),
+    queue: await getQueueStats(),
     uptimeSec: Math.round(process.uptime()),
   });
 });
 
 app.use('/api/workspace', createSmartRateLimiter({ tier: 'workspace', windowMs: 60e3, max: 400, banAfterHits: 1200, banSeconds: 600 }));
 app.use('/api/auth', authRoutes);
-app.use('/api', catalogRoutes);
+app.use('/api', createSmartRateLimiter({ tier: 'public', windowMs: 60e3, max: 240, banAfterHits: 700, banSeconds: 600 }), catalogRoutes);
 app.use('/api/showcases', showcaseRoutes);
 app.use('/api/quotes', quoteRoutes);
 app.use('/api/orders', orderRoutes);

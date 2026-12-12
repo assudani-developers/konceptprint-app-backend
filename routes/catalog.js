@@ -62,7 +62,12 @@ r.get('/categories', async (_req, res) => {
   res.json(out);
 });
 
-r.get('/products', (req, res) => {
+r.get('/products', async (req, res) => {
+  const cacheKey = !req.user ? `api:products:${JSON.stringify(req.query)}` : '';
+  if (cacheKey) {
+    const cached = await cacheGet(cacheKey);
+    if (cached) return res.json(cached);
+  }
   const { category, q, featured, corporate, sort, ids } = req.query;
   let list = col('products').filter((p) => p.active);
   if (category) {
@@ -88,6 +93,7 @@ r.get('/products', (req, res) => {
   if (sort === 'price-desc') out.sort((a, b) => b.lowestUnit - a.lowestUnit);
   if (sort === 'popular') out.sort((a, b) => b.reviews - a.reviews || Number(b.featured) - Number(a.featured));
   if (sort === 'new') out.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  if (cacheKey) await cacheSet(cacheKey, out, 60);
   res.json(out);
 });
 
