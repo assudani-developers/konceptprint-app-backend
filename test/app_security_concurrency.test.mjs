@@ -272,6 +272,62 @@ test('Koncept App Backend Security, RBAC, Concurrency & Reliability Suite', { sk
     assert.equal(parsed[1].unitPrice, 95);
   });
 
+  await t.test('5c. Client logo mockup studio API & public proposal canvas board', async () => {
+    const prods = await (await fetch(`${BASE}/api/products`)).json();
+    const prod = prods[0];
+    const scRes = await (await fetch(`${BASE}/api/showcases`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...AUTH },
+      body: JSON.stringify({ clientName: 'Riya Gupta', company: 'Lotus Labs', productIds: [prod.id] }),
+    })).json();
+    assert.ok(scRes.slug);
+
+    // Public proposal board renders interactive canvas editor
+    const html = await (await fetch(`${BASE}/board/${scRes.slug}`)).text();
+    assert.ok(html.includes('id="mockCanvas"'));
+    assert.ok(html.includes('saveClientMockup'));
+
+    // Minimal valid 1x1 PNG binary
+    const png1x1 = Buffer.from(
+      '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
+      'hex'
+    );
+    const fd = new FormData();
+    fd.append('file', new Blob([png1x1], { type: 'image/png' }), 'client-logo.png');
+    fd.append('productId', prod.id);
+    fd.append('brandingNote', 'Laser engraving · Center chest');
+    fd.append('clientName', 'Riya Gupta');
+    fd.append('placement', JSON.stringify({ x: 0.45, y: 0.52, scale: 0.3, rotation: -5, opacity: 0.95, blend: 'multiply' }));
+
+    const uploadRes = await fetch(`${BASE}/api/showcases/${scRes.slug}/mockup`, { method: 'POST', body: fd });
+    assert.equal(uploadRes.status, 201);
+    const saved = await uploadRes.json();
+    assert.equal(saved.ok, true);
+    assert.ok(saved.mockupUrl.startsWith('/uploads/'));
+    assert.equal(saved.mockup.clientSubmitted, true);
+    assert.equal(saved.showcase.shortlist[0].mockupUrl, saved.mockupUrl);
+    assert.equal(saved.showcase.shortlist[0].mockupPlacement.scale, 0.3);
+
+    // Respects studio setting disabling client logo uploads
+    await fetch(`${BASE}/api/workspace/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', ...AUTH },
+      body: JSON.stringify({ clientMockups: false }),
+    });
+    const blockedRes = await fetch(`${BASE}/api/showcases/${scRes.slug}/mockup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ productId: prod.id, mockupUrl: saved.mockupUrl }),
+    });
+    assert.equal(blockedRes.status, 403);
+
+    await fetch(`${BASE}/api/workspace/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', ...AUTH },
+      body: JSON.stringify({ clientMockups: true }),
+    });
+  });
+
   await t.test('6. Auth rate limiting & gzip backup verification', async () => {
     let saw429 = false;
     for (let i = 0; i < 30; i++) {
