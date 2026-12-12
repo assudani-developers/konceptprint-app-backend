@@ -59,6 +59,12 @@ const staticOpts = {
   },
 };
 app.use('/uploads', express.static(UPLOAD_DIR, staticOpts));
+app.use('/fonts', express.static(path.join(__dirname, 'public', 'fonts'), {
+  maxAge: '30d',
+  setHeaders: (res) => {
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+  },
+}));
 if (fs.existsSync(SHARED_UPLOADS)) {
   app.use('/uploads', express.static(SHARED_UPLOADS, staticOpts));
 }

@@ -282,10 +282,17 @@ test('Koncept App Backend Security, RBAC, Concurrency & Reliability Suite', { sk
     })).json();
     assert.ok(scRes.slug);
 
-    // Public proposal board renders interactive canvas editor
+    // Public proposal board & catalogue serve local Instrument Serif + Inter fonts and left-aligned top branding
     const html = await (await fetch(`${BASE}/board/${scRes.slug}`)).text();
     assert.ok(html.includes('id="mockCanvas"'));
     assert.ok(html.includes('saveClientMockup'));
+    assert.ok(html.includes('Instrument Serif'));
+    assert.ok(html.includes('class="topbar"'));
+    const catHtml = await (await fetch(`${BASE}/c/full`)).text();
+    assert.ok(catHtml.includes('Instrument Serif'));
+    assert.ok(catHtml.includes('class="topbar"'));
+    const fontRes = await fetch(`${BASE}/fonts/InstrumentSerif-Regular.ttf`);
+    assert.equal(fontRes.status, 200);
 
     // Minimal valid 1x1 PNG binary
     const png1x1 = Buffer.from(
