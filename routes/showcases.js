@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { col, insert, update, remove, slugify, code, getSettings } from '../lib/db.js';
-import { optionalUser } from '../lib/auth.js';
+import { optionalUser, requireStaff, readTokenFromReq, staffForToken } from '../lib/auth.js';
+import { isTokenRevoked } from '../lib/infra/redisClient.js';
 import { withMeta } from './catalog.js';
 import { unitPrice, round2 } from '../lib/pricing.js';
 
@@ -62,7 +63,7 @@ export function hydrateShowcase(sc, user) {
   };
 }
 
-r.get('/', (req, res) => {
+r.get('/', requireStaff, (req, res) => {
   res.json(col('showcases').map((sc) => hydrateShowcase(sc, req.user)));
 });
 
@@ -75,7 +76,7 @@ r.get('/:slug', (req, res) => {
   res.json(hydrateShowcase(sc, req.user));
 });
 
-r.post('/', (req, res) => {
+r.post('/', requireStaff, (req, res) => {
   const b = req.body || {};
   const clientName = s(b.clientName, 120);
   const company = s(b.company, 140) || clientName;
@@ -122,10 +123,15 @@ r.post('/', (req, res) => {
   res.json(hydrateShowcase(sc, req.user));
 });
 
-r.patch('/:slug', (req, res) => {
+r.patch('/:slug', async (req, res) => {
   const sc = col('showcases').find((x) => x.slug === req.params.slug || x.id === req.params.slug);
   if (!sc) return res.status(404).json({ error: 'Showcase not found' });
-  const b = req.body || {};
+  // Clients (no team login) may only shortlist, approve / ask for changes and give a PO number.
+  const t = readTokenFromReq(req);
+  const staff = t && !(await isTokenRevoked(t.jti)) ? staffForToken(t) : null;
+  const raw = req.body || {};
+  const b = staff ? raw : Object.fromEntries(Object.entries(raw).filter(([k]) => ['shortlist', 'quoteStatus', 'approvedBy', 'poNumber'].includes(k)));
+  if (!staff && b.quoteStatus && !['approved', 'changes_requested'].includes(b.quoteStatus)) delete b.quoteStatus;
   const patch = {};
   for (const k of ['title', 'clientName', 'company', 'phone', 'email', 'budgetLabel', 'notes', 'poNumber', 'approvedBy']) {
     if (k in b) patch[k] = s(b[k], 1000);
@@ -169,7 +175,7 @@ r.patch('/:slug', (req, res) => {
   res.json(hydrateShowcase(updated, req.user));
 });
 
-r.delete('/:slug', (req, res) => {
+r.delete('/:slug', requireStaff, (req, res) => {
   const sc = col('showcases').find((x) => x.slug === req.params.slug || x.id === req.params.slug);
   if (!sc) return res.status(404).json({ error: 'Showcase not found' });
   res.json({ ok: remove('showcases', sc.id) });

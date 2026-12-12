@@ -18,7 +18,8 @@ export const withMeta = (p, user) => {
   const view = priceView(p, user, settings);
   const priced = { ...p, ...view };
   const sorted = [...view.tiers].sort((a, b) => a.min - b.min);
-  const { resellerTiers, ...pub } = priced;
+  // Team-only details never leave the workspace.
+  const { resellerTiers, supplierId, supplierPrice, internalNotes, driveFolder, rackShelf, sampleLocation, sampleCodes, costPrice, openingStock, ...pub } = priced;
   const blankSorted = [...(view.blankTiers || [])].sort((a, b) => a.min - b.min);
   const blank = blankSorted.length
     ? { blankMinQty: blankSorted[0].min, blankFrom: unitPrice(priced, blankSorted.at(-1).min, {}, 'blank'), blankStartingAt: unitPrice(priced, blankSorted[0].min, {}, 'blank') }

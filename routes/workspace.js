@@ -7,7 +7,8 @@ import {
   getRolesMatrix, getErrorLogs, getSnapshot,
 } from '../lib/db.js';
 import { withMeta } from './catalog.js';
-import { optionalUser } from '../lib/auth.js';
+import { linkProductsFor } from '../lib/cataloguePage.js';
+import { optionalUser, requireManager, canSeeCosts, WORKSPACE_ROLES } from '../lib/auth.js';
 import { emitRealtime } from '../lib/infra/realtime.js';
 import { runJsonBackup } from '../lib/infra/backup.js';
 
@@ -159,9 +160,45 @@ export function buildNewProduct(body, categories = col('categories'), products =
       lowStock,
       blankEnabled: false,
       blankTiers: [],
+      ...productExtras(body),
     },
   };
 }
+
+// Showkase-style product details: tax, packing, branding, samples, sourcing, internal notes, visibility.
+const BRANDING_DEFAULT = ['Laser engraving', 'UV print', 'Screen print', 'Pad print', 'Embroidery', 'Sublimation', 'DTF print', 'Digital print', 'Embossing', 'Debossing'];
+export function productExtras(b = {}, { canSeeCosts: managers = true } = {}) {
+  const out = {};
+  const list = (v, n, max) => (Array.isArray(v) ? v : String(v ?? '').split(',')).map((x) => str(x, n)).filter(Boolean).slice(0, max);
+  if (b.tags != null) out.tags = list(b.tags, 40, 20);
+  if (b.replyCodes != null) out.replyCodes = list(b.replyCodes, 20, 10).map((x) => x.toUpperCase().replace(/\s+/g, ''));
+  if (b.brandingMethods != null) out.brandingMethods = list(b.brandingMethods, 60, 20);
+  for (const [k, n] of [['model', 60], ['hsn', 12], ['rackShelf', 60], ['size', 80], ['weight', 40], ['material', 80], ['cartonWeight', 40], ['packaging', 120], ['sampleLocation', 120], ['internalNotes', 1500], ['driveFolder', 500], ['videoUrl', 500]]) {
+    if (b[k] != null) out[k] = str(b[k], n);
+  }
+  if (b.gstRate != null) out.gstRate = b.gstRate === '' ? null : Math.max(0, Math.min(40, num(b.gstRate, 0)));
+  for (const k of ['piecesPerCarton', 'samplePieces', 'openingStock']) if (b[k] != null) out[k] = Math.max(0, Math.floor(num(b[k], 0)));
+  for (const k of ['publicCatalogue', 'packagingDone']) if (b[k] != null) out[k] = !!b[k];
+  if (Array.isArray(b.sampleCodes)) out.sampleCodes = b.sampleCodes.map((x) => str(x, 40)).filter(Boolean).slice(0, 60);
+  if (managers) {
+    if (b.supplierId != null) out.supplierId = str(b.supplierId, 60);
+    if (b.supplierPrice != null) out.supplierPrice = b.supplierPrice === '' ? null : Math.max(0, num(b.supplierPrice, 0));
+  }
+  return out;
+}
+// What the team sees. Supplier and purchase price only for owners, admins and managers.
+export function workspaceProduct(p, managers) {
+  const { supplierId, supplierPrice, ...rest } = p;
+  const sup = managers && supplierId ? findById('suppliers', supplierId) : null;
+  return {
+    ...rest,
+    tags: p.tags || [], replyCodes: p.replyCodes || [], brandingMethods: p.brandingMethods || [],
+    publicCatalogue: p.publicCatalogue !== false,
+    minQty: [...(p.tiers || [])].sort((a, b) => a.min - b.min)[0]?.min || 1,
+    ...(managers ? { supplierId: supplierId || '', supplierPrice: supplierPrice ?? null, supplierName: sup?.name || '' } : {}),
+  };
+}
+export { BRANDING_DEFAULT };
 
 export function buildProductBatch(rows, categories = col('categories'), products = col('products')) {
   if (!Array.isArray(rows) || rows.length === 0) return { error: 'Choose a CSV with at least one product row.' };
@@ -214,6 +251,9 @@ function settingsPayload(s) {
     upiId: s.upiId || '',
     paymentDueDays: s.paymentDueDays ?? 15,
     invoiceTerms: s.invoiceTerms || '',
+    watermarkPhotos: !!s.watermarkPhotos,
+    clientMockups: !!s.clientMockups,
+    designersSeeContact: !!s.designersSeeContact,
   };
 }
 
@@ -235,22 +275,28 @@ function ledgerPayload() {
 r.get('/', optionalUser, (req, res) => {
   const s = getSettings();
   const orders = confirmedOrdersList(req.user);
+  const managers = canSeeCosts(req.staff);
   res.json({
+    me: { ...req.staff, canSeeCosts: managers },
     settings: settingsPayload(s),
     confirmedOrders: orders,
-    leads: col('leads'),
+    leads: leadsFor(req),
     whatsapp: getRoot('whatsapp'),
     mockups: col('mockups'),
-    payments: col('payments'),
-    dispatches: col('dispatches'),
-    samples: col('samples'),
-    suppliers: col('suppliers'),
-    purchaseOrders: col('purchaseOrders'),
+    payments: col('payments').map(invoiceOut),
+    dispatches: col('dispatches').map(dispatchOut),
+    samples: col('samples').map(sampleOut),
+    suppliers: managers ? col('suppliers') : [],
+    purchaseOrders: managers ? col('purchaseOrders').map(poOut) : [],
+    catalogueLinks: col('catalogueLinks'),
+    products: col('products').map((p) => workspaceProduct(p, managers)),
     giftBoxes: col('giftBoxes'),
     categories: categoriesWithCounts(),
-    team: col('team'),
+    team: col('team').map(teamOut),
     ledger: ledgerPayload(),
-    reports: buildReports(),
+    reports: managers ? buildReports() : { ...buildReports(), poSpend: null, estimatedMarginPct: null },
+    leadOptions: { stages: LEAD_STAGES, sources: LEAD_SOURCES },
+    roles: WORKSPACE_ROLES,
   });
 });
 
@@ -281,30 +327,149 @@ r.patch('/orders/:id', (req, res) => {
 });
 
 // ---- Leads ----
-r.get('/leads', (_req, res) => res.json(col('leads')));
+export const LEAD_STAGES = ['new', 'contacted', 'requirement', 'showcase', 'negotiation', 'won', 'lost'];
+export const LEAD_SOURCES = ['whatsapp', 'website', 'indiamart', 'justdial', 'referral', 'exhibition', 'social', 'cold_call', 'import', 'other'];
+const LEAD_TEMPS = ['hot', 'warm', 'cold'];
+const LEGACY_STAGE = { quoted: 'showcase' };
+const leadStage = (v, fb = 'new') => { const x = LEGACY_STAGE[v] || v; return LEAD_STAGES.includes(x) ? x : fb; };
+const leadSource = (v) => {
+  const x = String(v || '').toLowerCase();
+  if (LEAD_SOURCES.includes(x)) return x;
+  if (x.includes('whatsapp')) return 'whatsapp';
+  if (x.includes('web') || x.includes('signup') || x.includes('showcase')) return 'website';
+  if (x.includes('india')) return 'indiamart';
+  if (x.includes('just')) return 'justdial';
+  if (x.includes('insta') || x.includes('face')) return 'social';
+  return x ? 'other' : 'other';
+};
+const isoOrEmpty = (v) => { if (!v) return ''; const d = new Date(v); return Number.isNaN(d.getTime()) ? '' : d.toISOString(); };
+const staffName = (req) => req.staff?.name || req.user?.name || 'Team';
+const staffId = (req) => req.staff?.teamId || req.staff?.id || '';
+const leadNote = (lead, req, text) => [{ at: new Date().toISOString(), by: staffName(req), text: str(text, 400) }, ...(lead?.history || [])].slice(0, 60);
+
+function leadFields(b, cur = {}) {
+  const out = {};
+  for (const [k, n] of [['name', 120], ['company', 120], ['phone', 30], ['email', 120], ['city', 80], ['requirement', 600], ['notes', 1000], ['followUpNote', 300], ['budget', 80]]) {
+    if (b[k] != null) out[k] = str(b[k], n);
+  }
+  if (out.email) out.email = out.email.toLowerCase();
+  if (b.stage != null) out.stage = leadStage(b.stage, cur.stage || 'new');
+  if (b.source != null) out.source = leadSource(b.source);
+  if (b.temperature != null) out.temperature = LEAD_TEMPS.includes(b.temperature) ? b.temperature : 'warm';
+  if (b.value != null) out.value = Math.max(0, num(b.value, 0));
+  if (b.qty != null) out.qty = Math.max(0, Math.floor(num(b.qty, 0)));
+  if (b.ownerId != null) out.ownerId = str(b.ownerId, 60);
+  if (b.nextFollowUp != null) out.nextFollowUp = isoOrEmpty(b.nextFollowUp);
+  if (Array.isArray(b.tags)) out.tags = b.tags.map((x) => str(x, 40)).filter(Boolean).slice(0, 12);
+  return out;
+}
+
+// Old leads used free-text sources and a 'quoted' stage; normalise them on the way out.
+const leadOut = (l) => ({
+  ...l,
+  stage: leadStage(l.stage),
+  source: leadSource(l.source),
+  temperature: LEAD_TEMPS.includes(l.temperature) ? l.temperature : 'warm',
+  sourceLabel: l.source,
+});
+
+// Designers see client contact details only when the owner allows it in settings.
+const hideContact = (req) => req.staff?.role === 'Designer' && !getSettings().designersSeeContact;
+const leadsFor = (req) => col('leads').map(leadOut).map((l) => (hideContact(req) ? { ...l, phone: '', email: '' } : l));
+r.get('/leads', (req, res) => res.json(leadsFor(req)));
 r.post('/leads', (req, res) => {
-  const name = str(req.body.name, 120);
-  if (!name) return res.status(400).json({ error: 'Lead contact name is required' });
+  const f = leadFields(req.body || {});
+  if (!f.name) return res.status(400).json({ error: 'Lead contact name is required' });
   const row = insert('leads', {
-    name,
-    company: str(req.body.company, 120),
-    phone: str(req.body.phone, 30),
-    email: str(req.body.email, 120),
-    source: str(req.body.source || 'WhatsApp / Direct', 60),
-    stage: str(req.body.stage || 'new', 30),
-    value: num(req.body.value, 0),
-    notes: str(req.body.notes, 400),
+    company: '', phone: '', email: '', city: '', requirement: '', notes: '', followUpNote: '', value: 0, tags: [],
+    stage: 'new', source: 'other', temperature: 'warm', nextFollowUp: '',
+    ownerId: staffId(req),
+    ...f,
+    lastContactAt: new Date().toISOString(),
+    history: leadNote(null, req, 'Lead added'),
   });
-  res.json(row);
+  logActivity('Lead added', row.name, row.company, row.company, staffName(req));
+  res.json(leadOut(row));
 });
 r.patch('/leads/:id', (req, res) => {
-  const updated = update('leads', req.params.id, {
-    ...(req.body.stage ? { stage: str(req.body.stage, 30) } : {}),
-    ...(req.body.value != null ? { value: num(req.body.value, 0) } : {}),
-    ...(req.body.notes != null ? { notes: str(req.body.notes, 400) } : {}),
+  const cur = findById('leads', req.params.id);
+  if (!cur) return res.status(404).json({ error: 'Lead not found' });
+  const f = leadFields(req.body || {}, cur);
+  const notes = [];
+  if (f.stage && f.stage !== leadStage(cur.stage)) notes.push(`Stage → ${f.stage}`);
+  if (f.nextFollowUp !== undefined && f.nextFollowUp !== cur.nextFollowUp) notes.push(f.nextFollowUp ? `Follow-up set for ${f.nextFollowUp.slice(0, 10)}` : 'Follow-up cleared');
+  if (req.body?.log) notes.push(str(req.body.log, 400));
+  const patch = { ...f };
+  if (notes.length) {
+    patch.history = leadNote(cur, req, notes.join(' · '));
+    patch.lastContactAt = new Date().toISOString();
+  }
+  if (f.stage === 'won' && !cur.wonAt) patch.wonAt = new Date().toISOString();
+  res.json(leadOut(update('leads', cur.id, patch)));
+});
+// Done with today's call: logs it, clears or moves the follow-up.
+r.post('/leads/:id/follow-up-done', (req, res) => {
+  const cur = findById('leads', req.params.id);
+  if (!cur) return res.status(404).json({ error: 'Lead not found' });
+  const next = isoOrEmpty(req.body?.nextFollowUp);
+  const note = str(req.body?.note, 400) || 'Follow-up done';
+  const now = new Date().toISOString();
+  const updated = update('leads', cur.id, {
+    nextFollowUp: next,
+    followUpNote: next ? str(req.body?.nextNote, 300) : '',
+    lastContactAt: now,
+    followUpsDone: [{ at: now, by: staffId(req) }, ...(cur.followUpsDone || [])].slice(0, 100),
+    history: leadNote(cur, req, `${note}${next ? ` · next ${next.slice(0, 10)}` : ''}`),
   });
-  if (!updated) return res.status(404).json({ error: 'Lead not found' });
-  res.json(updated);
+  res.json(leadOut(updated));
+});
+r.delete('/leads/:id', (req, res) => res.json({ ok: remove('leads', req.params.id) }));
+r.post('/leads/import', (req, res) => {
+  const rows = Array.isArray(req.body?.leads) ? req.body.leads : [];
+  if (!rows.length) return res.status(400).json({ error: 'No rows to import.' });
+  if (rows.length > 1000) return res.status(400).json({ error: 'Import at most 1,000 leads at a time.' });
+  const digits = (p) => String(p || '').replace(/\D/g, '').slice(-10);
+  const known = new Set(col('leads').map((l) => digits(l.phone)).filter(Boolean));
+  let added = 0; let skipped = 0;
+  for (const row of rows) {
+    const f = leadFields({ source: 'import', ...row });
+    if (!f.name && !f.company) { skipped += 1; continue; }
+    const d = digits(f.phone);
+    if (d && known.has(d)) { skipped += 1; continue; }
+    if (d) known.add(d);
+    insert('leads', {
+      company: '', phone: '', email: '', city: '', requirement: '', notes: '', followUpNote: '', value: 0, tags: [],
+      stage: 'new', temperature: 'warm', nextFollowUp: '', ownerId: '',
+      ...f, name: f.name || f.company,
+      lastContactAt: '', history: leadNote(null, req, 'Imported'),
+    });
+    added += 1;
+  }
+  logActivity('Leads imported', `${added} leads`, '', '', staffName(req));
+  res.json({ added, skipped });
+});
+// Per team member: open leads, follow-ups due today / overdue, won this month.
+r.get('/leads/overview', (_req, res) => {
+  const now = new Date();
+  const dayEnd = new Date(now); dayEnd.setHours(23, 59, 59, 999);
+  const dayStart = new Date(now); dayStart.setHours(0, 0, 0, 0);
+  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+  const leads = col('leads').map(leadOut);
+  const people = [...col('team').map((m) => ({ id: m.id, name: m.name, role: m.role })), { id: '', name: 'Not assigned', role: '' }];
+  res.json(people.map((p) => {
+    const mine = leads.filter((l) => (l.ownerId || '') === p.id);
+    const open = mine.filter((l) => !['won', 'lost'].includes(l.stage));
+    const fu = open.filter((l) => l.nextFollowUp);
+    return {
+      ...p,
+      open: open.length,
+      openValue: open.reduce((a, l) => a + num(l.value, 0), 0),
+      dueToday: fu.filter((l) => new Date(l.nextFollowUp) >= dayStart && new Date(l.nextFollowUp) <= dayEnd).length,
+      overdue: fu.filter((l) => new Date(l.nextFollowUp) < dayStart).length,
+      wonThisMonth: mine.filter((l) => l.stage === 'won' && new Date(l.wonAt || l.updatedAt || 0) >= monthStart).length,
+      doneToday: mine.reduce((a, l) => a + (l.followUpsDone || []).filter((x) => new Date(x.at) >= dayStart).length, 0),
+    };
+  }).filter((p) => p.id || p.open));
 });
 
 // ---- WhatsApp Assistant ----
@@ -347,81 +512,260 @@ r.patch('/mockups/:id', (req, res) => {
 });
 
 // ---- Payments & Invoices ----
-r.get('/payments', (_req, res) => res.json(col('payments')));
+const round2 = (n) => Math.round(num(n, 0) * 100) / 100;
+const dayMs = 86400e3;
+// Older rows had only a status; a 'paid' one counts as fully received.
+function invoiceOut(inv) {
+  const amount = round2(inv.amount);
+  const receipts = Array.isArray(inv.receipts) ? inv.receipts : (inv.status === 'paid' ? [{ id: 'legacy', amount, method: inv.method || '', at: inv.updatedAt || inv.createdAt, ref: '' }] : []);
+  const received = round2(receipts.reduce((a, x) => a + num(x.amount, 0), 0));
+  const balance = round2(Math.max(0, amount - received));
+  const cancelled = inv.status === 'cancelled';
+  const payStatus = cancelled ? 'cancelled' : balance <= 0.004 ? 'paid' : received > 0 ? 'part' : 'unpaid';
+  const due = inv.dueDate ? new Date(inv.dueDate) : null;
+  const overdue = !cancelled && balance > 0 && due && due.getTime() < Date.now() - dayMs / 2;
+  const kind = /proforma/i.test(inv.type || '') ? 'proforma' : 'tax';
+  return { ...inv, amount, receipts, received, balance, payStatus, overdue: !!overdue, kind, invoiceDate: inv.invoiceDate || inv.createdAt };
+}
+function periodRange(q) {
+  const now = new Date();
+  const fyStart = (y) => new Date(y, 3, 1); // Indian financial year starts 1 April
+  const curFy = now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1;
+  switch (q.period) {
+    case 'this_month': return [new Date(now.getFullYear(), now.getMonth(), 1), new Date(now.getFullYear(), now.getMonth() + 1, 1)];
+    case 'last_month': return [new Date(now.getFullYear(), now.getMonth() - 1, 1), new Date(now.getFullYear(), now.getMonth(), 1)];
+    case 'this_fy': return [fyStart(curFy), fyStart(curFy + 1)];
+    case 'last_fy': return [fyStart(curFy - 1), fyStart(curFy)];
+    case 'custom': {
+      const f = q.from ? new Date(q.from) : new Date(0);
+      const t = q.to ? new Date(new Date(q.to).getTime() + dayMs) : new Date(8.64e15);
+      return [Number.isNaN(f.getTime()) ? new Date(0) : f, Number.isNaN(t.getTime()) ? new Date(8.64e15) : t];
+    }
+    default: return [new Date(0), new Date(8.64e15)];
+  }
+}
+const inRange = (d, [f, t]) => { const x = new Date(d || 0); return x >= f && x < t; };
+
+function invoiceReport(q = {}) {
+  const range = periodRange(q);
+  let invoices = col('payments').map(invoiceOut).filter((i) => inRange(i.invoiceDate, range));
+  if (q.kind === 'tax' || q.kind === 'proforma') invoices = invoices.filter((i) => i.kind === q.kind);
+  const all = invoices;
+  if (q.status === 'not_paid') invoices = invoices.filter((i) => ['unpaid', 'part'].includes(i.payStatus));
+  else if (q.status === 'overdue') invoices = invoices.filter((i) => i.overdue);
+  else if (['part', 'unpaid', 'paid', 'cancelled'].includes(q.status)) invoices = invoices.filter((i) => i.payStatus === q.status);
+  const receipts = col('payments').map(invoiceOut).flatMap((i) => i.receipts.map((r) => ({ ...r, invoiceId: i.id, invoiceNumber: i.invoiceNumber, clientName: i.clientName })))
+    .filter((r) => inRange(r.at, range));
+  const live = all.filter((i) => i.payStatus !== 'cancelled');
+  const tax = live.filter((i) => i.kind === 'tax');
+  return {
+    invoices: invoices.sort((x, y) => new Date(y.invoiceDate) - new Date(x.invoiceDate)),
+    receipts: receipts.sort((x, y) => new Date(y.at) - new Date(x.at)),
+    summary: {
+      invoiced: round2(tax.reduce((a, i) => a + i.amount, 0)), invoicedCount: tax.length,
+      received: round2(receipts.reduce((a, r) => a + num(r.amount, 0), 0)), receivedCount: receipts.length,
+      outstanding: round2(live.reduce((a, i) => a + i.balance, 0)), outstandingCount: live.filter((i) => i.balance > 0).length,
+      overdue: round2(live.filter((i) => i.overdue).reduce((a, i) => a + i.balance, 0)), overdueCount: live.filter((i) => i.overdue).length,
+    },
+  };
+}
+
+r.get('/payments', (req, res) => res.json(req.query.period || req.query.kind || req.query.status ? invoiceReport(req.query) : col('payments').map(invoiceOut)));
+r.get('/payments/report', (req, res) => res.json(invoiceReport(req.query)));
 r.post('/payments', (req, res) => {
   const clientName = str(req.body.clientName, 120);
   if (!clientName) return res.status(400).json({ error: 'Client name is required' });
+  const amount = round2(Math.max(0, num(req.body.amount, 0)));
+  const invoiceDate = isoOrEmpty(req.body.invoiceDate) || new Date().toISOString();
+  const dueDays = num(getSettings().paymentDueDays, 15);
+  const receipts = [];
+  // Old app versions sent status 'paid' when the money was already in.
+  if (req.body.status === 'paid' && amount > 0) receipts.push({ id: code('RC'), amount, method: str(req.body.method || 'UPI / Bank Transfer', 40), at: new Date().toISOString(), ref: '', by: staffName(req) });
   const row = insert('payments', {
     invoiceNumber: str(req.body.invoiceNumber || code('INV'), 40),
     clientName,
+    clientGstin: str(req.body.clientGstin, 20).toUpperCase(),
     orderNumber: str(req.body.orderNumber, 40),
-    amount: num(req.body.amount, 0),
+    amount,
+    taxAmount: round2(num(req.body.taxAmount, 0)),
     method: str(req.body.method || 'UPI / Bank Transfer', 40),
-    type: str(req.body.type || 'Tax Invoice', 40),
-    status: str(req.body.status || 'pending', 20),
+    type: /proforma/i.test(req.body.type || '') ? 'Proforma' : 'Tax Invoice',
+    invoiceDate,
+    dueDate: isoOrEmpty(req.body.dueDate) || new Date(new Date(invoiceDate).getTime() + dueDays * dayMs).toISOString(),
+    status: 'active',
+    receipts,
+    notes: str(req.body.notes, 400),
   });
-  res.json(row);
+  logActivity('Invoice created', row.invoiceNumber, row.orderNumber, clientName, staffName(req));
+  res.json(invoiceOut(row));
+});
+// Record money received against an invoice (part payments allowed).
+r.post('/payments/:id/receive', (req, res) => {
+  const inv = findById('payments', req.params.id);
+  if (!inv) return res.status(404).json({ error: 'Invoice not found' });
+  const cur = invoiceOut(inv);
+  if (cur.payStatus === 'cancelled') return res.status(400).json({ error: 'This invoice is cancelled.' });
+  const amount = round2(num(req.body.amount, 0));
+  if (!(amount > 0)) return res.status(400).json({ error: 'Enter the amount received.' });
+  if (amount > cur.balance + 0.01) return res.status(400).json({ error: `Only ${cur.balance} is left to receive on this invoice.` });
+  const receipt = { id: code('RC'), amount, method: str(req.body.method || 'UPI / Bank Transfer', 40), at: isoOrEmpty(req.body.date) || new Date().toISOString(), ref: str(req.body.ref, 80), by: staffName(req) };
+  const updated = update('payments', inv.id, { receipts: [...cur.receipts, receipt], status: 'active' });
+  logActivity('Payment received', `${amount}`, inv.invoiceNumber, inv.clientName, staffName(req));
+  res.json(invoiceOut(updated));
 });
 r.patch('/payments/:id', (req, res) => {
-  const updated = update('payments', req.params.id, {
-    ...(req.body.status ? { status: str(req.body.status, 20) } : {}),
-  });
-  if (!updated) return res.status(404).json({ error: 'Payment not found' });
-  res.json(updated);
+  const inv = findById('payments', req.params.id);
+  if (!inv) return res.status(404).json({ error: 'Payment not found' });
+  const patch = {};
+  if (req.body.status === 'cancelled') patch.status = 'cancelled';
+  else if (req.body.status === 'active') patch.status = 'active';
+  else if (req.body.status === 'paid') {
+    // Mark fully paid: records the remaining balance as one receipt.
+    const cur = invoiceOut(inv);
+    if (cur.balance > 0) patch.receipts = [...cur.receipts, { id: code('RC'), amount: cur.balance, method: str(req.body.method || inv.method || 'UPI / Bank Transfer', 40), at: new Date().toISOString(), ref: '', by: staffName(req) }];
+    patch.status = 'active';
+  }
+  if (req.body.dueDate != null) patch.dueDate = isoOrEmpty(req.body.dueDate);
+  if (req.body.notes != null) patch.notes = str(req.body.notes, 400);
+  res.json(invoiceOut(update('payments', inv.id, patch)));
+});
+// Excel-friendly CSV files for Tally / Zoho: all invoices, Zoho import columns, Tally sales vouchers, payments.
+r.get('/payments/export', (req, res) => {
+  const rep = invoiceReport(req.query);
+  const csv = (rows) => rows.map((r) => r.map((v) => {
+    const t = String(v ?? '');
+    return /[",\n]/.test(t) || /^[=+\-@]/.test(t) ? `"${t.replace(/^([=+\-@])/, "'$1").replace(/"/g, '""')}"` : t;
+  }).join(',')).join('\n');
+  const d = (x) => (x ? new Date(x).toISOString().slice(0, 10) : '');
+  const tax = rep.invoices.filter((i) => i.kind === 'tax' && i.payStatus !== 'cancelled');
+  const s = getSettings();
+  res.json({ files: [
+    { name: 'invoices.csv', csv: csv([['Invoice', 'Type', 'Date', 'Due', 'Client', 'GSTIN', 'Order', 'Amount', 'Received', 'Balance', 'Status'],
+      ...rep.invoices.map((i) => [i.invoiceNumber, i.type, d(i.invoiceDate), d(i.dueDate), i.clientName, i.clientGstin || '', i.orderNumber, i.amount, i.received, i.balance, i.overdue ? 'overdue' : i.payStatus])]) },
+    { name: 'zoho-books-invoices.csv', csv: csv([['Invoice Number', 'Invoice Date', 'Due Date', 'Customer Name', 'GST Identification Number (GSTIN)', 'Place of Supply', 'Item Name', 'Item Price', 'Quantity', 'Item Tax %', 'Invoice Status'],
+      ...tax.map((i) => [i.invoiceNumber, d(i.invoiceDate), d(i.dueDate), i.clientName, i.clientGstin || '', '', `Order ${i.orderNumber || i.invoiceNumber}`, round2(i.amount - num(i.taxAmount, 0)), 1, s.gstRate ?? 18, i.payStatus === 'paid' ? 'Closed' : 'Open'])]) },
+    { name: 'tally-sales-vouchers.csv', csv: csv([['Voucher Date', 'Voucher Type', 'Voucher Number', 'Party Ledger', 'Party GSTIN', 'Sales Ledger', 'Taxable Value', 'Tax Amount', 'Total', 'Narration'],
+      ...tax.map((i) => [d(i.invoiceDate), 'Sales', i.invoiceNumber, i.clientName, i.clientGstin || '', 'Sales', round2(i.amount - num(i.taxAmount, 0)), round2(i.taxAmount), i.amount, i.orderNumber ? `Order ${i.orderNumber}` : ''])]) },
+    { name: 'payments-received.csv', csv: csv([['Date', 'Invoice', 'Client', 'Amount', 'Method', 'Reference'],
+      ...rep.receipts.map((r) => [d(r.at), r.invoiceNumber, r.clientName, r.amount, r.method, r.ref || ''])]) },
+  ] });
 });
 
 // ---- Dispatch ----
-r.get('/dispatches', (_req, res) => res.json(col('dispatches')));
+const DISPATCH_STATUS = ['packed', 'shipped', 'delivered', 'cancelled'];
+const dispatchStatus = (v) => (v === 'dispatched' ? 'shipped' : DISPATCH_STATUS.includes(v) ? v : 'packed');
+const dispatchOut = (d) => ({ ...d, status: dispatchStatus(d.status) });
+// Keeps the order's dispatched quantity in step with its (non-cancelled) dispatches.
+function syncOrderDispatch(orderRef) {
+  if (!orderRef) return;
+  const ds = col('dispatches').filter((d) => d.orderRef === orderRef && dispatchStatus(d.status) !== 'cancelled');
+  const qty = ds.reduce((a, d) => a + num(d.qtyDispatched, 0), 0);
+  const allDelivered = ds.length > 0 && ds.every((d) => dispatchStatus(d.status) === 'delivered');
+  if (orderRef.startsWith('sc-')) {
+    const sc = findById('showcases', orderRef.slice(3));
+    if (sc) {
+      const total = (sc.shortlist || []).reduce((a, x) => a + num(x.qty, 0), 0);
+      update('showcases', sc.id, { dispatchedQty: qty, dispatchStatus: qty <= 0 ? 'confirmed' : qty < total ? 'partly_dispatched' : allDelivered ? 'delivered' : 'dispatched' });
+    }
+  } else {
+    const o = findById('orders', orderRef);
+    if (o) {
+      const total = (o.items || []).reduce((a, x) => a + num(x.qty, 0), 0);
+      update('orders', o.id, { dispatchedQty: qty, ...(qty >= total && total > 0 ? { status: allDelivered ? 'delivered' : 'shipped' } : {}) });
+    }
+  }
+}
+r.get('/dispatches', (_req, res) => res.json(col('dispatches').map(dispatchOut)));
 r.post('/dispatches', (req, res) => {
   const clientName = str(req.body.clientName, 120);
   if (!clientName) return res.status(400).json({ error: 'Client name is required' });
+  const items = Array.isArray(req.body.items) ? req.body.items.slice(0, 60).map((i) => ({ productId: str(i.productId, 60), name: str(i.name, 160), qty: Math.max(0, Math.floor(num(i.qty, 0))) })).filter((i) => i.qty > 0) : [];
   const row = insert('dispatches', {
     challanNumber: str(req.body.challanNumber || code('DC'), 40),
     orderNumber: str(req.body.orderNumber, 40),
+    orderRef: str(req.body.orderRef, 60),
     clientName,
+    address: str(req.body.address, 400),
     courier: str(req.body.courier || 'BlueDart Surface', 60),
     awb: str(req.body.awb, 60),
-    boxes: num(req.body.boxes, 1),
-    qtyDispatched: num(req.body.qtyDispatched, 0),
-    status: str(req.body.status || 'dispatched', 30),
+    trackingUrl: str(req.body.trackingUrl, 300),
+    boxes: Math.max(1, num(req.body.boxes, 1)),
+    weightKg: Math.max(0, num(req.body.weightKg, 0)),
+    items,
+    qtyDispatched: items.length ? items.reduce((a, i) => a + i.qty, 0) : num(req.body.qtyDispatched, 0),
+    status: dispatchStatus(req.body.status === 'dispatched' ? 'shipped' : req.body.status),
+    shippedAt: ['shipped', 'dispatched'].includes(req.body.status) ? new Date().toISOString() : '',
+    notes: str(req.body.notes, 400),
+    by: staffName(req),
   });
-  res.json(row);
+  syncOrderDispatch(row.orderRef);
+  logActivity('Dispatch created', `${row.qtyDispatched} pcs`, row.challanNumber, clientName, staffName(req));
+  res.json(dispatchOut(row));
 });
 r.patch('/dispatches/:id', (req, res) => {
-  const updated = update('dispatches', req.params.id, {
-    ...(req.body.status ? { status: str(req.body.status, 30) } : {}),
-    ...(req.body.awb != null ? { awb: str(req.body.awb, 60) } : {}),
-  });
-  if (!updated) return res.status(404).json({ error: 'Dispatch not found' });
-  res.json(updated);
+  const cur = findById('dispatches', req.params.id);
+  if (!cur) return res.status(404).json({ error: 'Dispatch not found' });
+  const patch = {};
+  if (req.body.status) {
+    patch.status = dispatchStatus(req.body.status);
+    if (patch.status === 'shipped' && !cur.shippedAt) patch.shippedAt = new Date().toISOString();
+    if (patch.status === 'delivered') patch.deliveredAt = new Date().toISOString();
+  }
+  for (const [k, n] of [['awb', 60], ['courier', 60], ['trackingUrl', 300], ['notes', 400]]) if (req.body[k] != null) patch[k] = str(req.body[k], n);
+  const updated = update('dispatches', cur.id, patch);
+  syncOrderDispatch(updated.orderRef);
+  res.json(dispatchOut(updated));
 });
 
 // ---- Samples ----
-r.get('/samples', (_req, res) => res.json(col('samples')));
+const SAMPLE_STATUS = ['out', 'back', 'lost', 'kept'];
+function sampleOut(x) {
+  const status = SAMPLE_STATUS.includes(x.status) ? x.status : x.status === 'returned' ? 'back' : 'out';
+  const due = x.returnDue ? new Date(x.returnDue) : null;
+  const startToday = new Date(); startToday.setHours(0, 0, 0, 0);
+  const endToday = new Date(startToday.getTime() + dayMs);
+  const overdueDays = status === 'out' && due && due < startToday ? Math.floor((startToday - due) / dayMs) + 1 : 0;
+  const ownerAfter = num(getSettings().sampleOverdueDays, 3);
+  return { ...x, status, overdueDays, dueToday: status === 'out' && !!due && due >= startToday && due < endToday, escalate: overdueDays > ownerAfter };
+}
+r.get('/samples', (_req, res) => res.json(col('samples').map(sampleOut)));
 r.post('/samples', (req, res) => {
   const clientName = str(req.body.clientName, 120);
   const productName = str(req.body.productName, 120);
   if (!clientName || !productName) return res.status(400).json({ error: 'Client and product name are required' });
+  const days = num(getSettings().samplePickupDays, 15);
+  const codes = Array.isArray(req.body.pieceCodes) ? req.body.pieceCodes.map((x) => str(x, 40)).filter(Boolean).slice(0, 50) : [];
   const row = insert('samples', {
     clientName,
     company: str(req.body.company, 120),
+    phone: str(req.body.phone, 30),
     productId: str(req.body.productId, 60),
     productName,
-    qty: num(req.body.qty, 1),
+    qty: Math.max(1, num(req.body.qty, codes.length || 1)),
+    pieceCodes: codes,
     status: 'out',
     lentAt: new Date().toISOString(),
-    returnDue: str(req.body.returnDue || new Date(Date.now() + 7 * 86400e3).toISOString(), 60),
+    returnDue: isoOrEmpty(req.body.returnDue) || new Date(Date.now() + days * dayMs).toISOString(),
+    givenBy: staffName(req),
+    givenById: staffId(req),
     notes: str(req.body.notes, 300),
   });
-  res.json(row);
+  logActivity('Sample given', productName, codes.join(' ') || `${row.qty} pcs`, clientName, staffName(req));
+  res.json(sampleOut(row));
 });
 r.patch('/samples/:id', (req, res) => {
-  const updated = update('samples', req.params.id, {
-    ...(req.body.status ? { status: str(req.body.status, 30) } : {}),
-    ...(req.body.notes != null ? { notes: str(req.body.notes, 300) } : {}),
-  });
-  if (!updated) return res.status(404).json({ error: 'Sample record not found' });
-  res.json(updated);
+  const cur = findById('samples', req.params.id);
+  if (!cur) return res.status(404).json({ error: 'Sample record not found' });
+  const patch = {};
+  if (req.body.status) {
+    patch.status = req.body.status === 'returned' ? 'back' : SAMPLE_STATUS.includes(req.body.status) ? req.body.status : cur.status;
+    if (patch.status !== 'out') patch.closedAt = new Date().toISOString();
+  }
+  if (req.body.notes != null) patch.notes = str(req.body.notes, 300);
+  if (req.body.returnDue != null) patch.returnDue = isoOrEmpty(req.body.returnDue);
+  const updated = update('samples', cur.id, patch);
+  if (patch.status && patch.status !== cur.status) logActivity(`Sample ${patch.status}`, cur.productName, (cur.pieceCodes || []).join(' '), cur.clientName, staffName(req));
+  res.json(sampleOut(updated));
 });
 
 // ---- Categories ----
@@ -446,6 +790,7 @@ r.delete('/categories/:id', (req, res) => res.json({ ok: remove('categories', re
 
 // ---- Products ----
 r.post('/products', optionalUser, (req, res) => {
+  if (!canSeeCosts(req.staff) && req.body) { delete req.body.supplierId; delete req.body.supplierPrice; }
   const result = buildNewProduct(req.body || {});
   if (result.error) return res.status(400).json({ error: result.error });
 
@@ -464,8 +809,8 @@ r.post('/products', optionalUser, (req, res) => {
       at: new Date().toISOString(),
     });
   }
-  logActivity('Product created', product.name, product.sku, '', req.user?.name || 'Workspace owner');
-  res.status(201).json(withMeta(product, req.user));
+  logActivity('Product created', product.name, product.sku, '', staffName(req));
+  res.status(201).json({ ...withMeta(product, req.user), ...workspaceProduct(product, canSeeCosts(req.staff)) });
 });
 r.post('/products/import', optionalUser, (req, res) => {
   const result = buildProductBatch(req.body?.products);
@@ -549,8 +894,8 @@ r.post('/photo-search', optionalUser, (req, res) => {
 });
 
 // ---- Suppliers ----
-r.get('/suppliers', (_req, res) => res.json(col('suppliers')));
-r.post('/suppliers', (req, res) => {
+r.get('/suppliers', requireManager, (_req, res) => res.json(col('suppliers')));
+r.post('/suppliers', requireManager, (req, res) => {
   const name = str(req.body.name, 140);
   if (!name) return res.status(400).json({ error: 'Supplier name is required' });
   const row = insert('suppliers', {
@@ -572,8 +917,8 @@ r.post('/suppliers', (req, res) => {
 });
 
 // ---- Purchase Orders ----
-r.get('/purchase-orders', (_req, res) => res.json(col('purchaseOrders')));
-r.post('/purchase-orders', async (req, res, next) => {
+r.get('/purchase-orders', requireManager, (_req, res) => res.json(col('purchaseOrders').map(poOut)));
+r.post('/purchase-orders', requireManager, async (req, res, next) => {
   try {
     const supplier = req.body.supplierId ? findById('suppliers', str(req.body.supplierId, 60)) : null;
     const supplierName = str(req.body.supplierName || supplier?.name, 140);
@@ -630,11 +975,77 @@ r.post('/purchase-orders', async (req, res, next) => {
     next(err);
   }
 });
-r.patch('/purchase-orders/:id', async (req, res, next) => {
+// Goods in: raises product stock (when tracked) and writes a ledger line.
+function creditStock({ productId, itemName, qty, ref, customer, by }) {
+  const p = productId ? findById('products', productId) : null;
+  let balance = qty;
+  if (p) {
+    balance = num(p.stock, 0) + qty;
+    update('products', p.id, { stock: balance });
+  }
+  return insert('stockMoves', { item: itemName || p?.name || 'Item', productId: p?.id || '', type: 'in', delta: qty, qty, balance, ref, customer, by, reason: 'Purchase received', at: new Date().toISOString() });
+}
+function poOut(po) {
+  const items = (po.items || []).map((it) => ({ ...it, receivedQty: Math.min(num(it.qty, 0), num(it.receivedQty, po.status === 'received' ? it.qty : 0)) }));
+  const paid = round2((po.supplierPayments || []).reduce((a, x) => a + num(x.amount, 0), 0));
+  const total = num(po.amount, 0);
+  const ordered = items.reduce((a, i) => a + num(i.qty, 0), 0);
+  const received = items.reduce((a, i) => a + num(i.receivedQty, 0), 0);
+  let status = po.status || 'open';
+  if (!['closed', 'cancelled'].includes(status)) status = ordered > 0 && received >= ordered ? 'received' : received > 0 ? 'part_received' : status === 'received' ? 'received' : 'open';
+  return { ...po, items, status, paid, balanceToPay: po.supplierPayments ? round2(Math.max(0, total - paid)) : num(po.balanceToPay, total), orderedQty: ordered, receivedQty: received };
+}
+// Enter a delivery: "300 now, 200 later". Each line can only receive what is still pending.
+r.post('/purchase-orders/:id/receive', requireManager, (req, res) => {
+  const po = findById('purchaseOrders', req.params.id);
+  if (!po) return res.status(404).json({ error: 'Purchase order not found' });
+  const cur = poOut(po);
+  if (['closed', 'cancelled'].includes(cur.status)) return res.status(400).json({ error: 'This purchase order is closed.' });
+  const lines = Array.isArray(req.body.lines) ? req.body.lines : [];
+  const items = cur.items.map((it) => ({ ...it }));
+  const got = [];
+  for (const l of lines) {
+    const i = Math.floor(num(l.index, -1));
+    const q = Math.floor(num(l.qty, 0));
+    if (!items[i] || q <= 0) continue;
+    const left = num(items[i].qty, 0) - num(items[i].receivedQty, 0);
+    if (q > left) return res.status(400).json({ error: `${items[i].itemName || 'Line ' + (i + 1)}: only ${left} left to receive.` });
+    items[i].receivedQty = num(items[i].receivedQty, 0) + q;
+    got.push({ index: i, qty: q, itemName: items[i].itemName, productId: items[i].productId });
+  }
+  if (!got.length) return res.status(400).json({ error: 'Enter how many pieces came in.' });
+  const at = isoOrEmpty(req.body.date) || new Date().toISOString();
+  for (const g of got) creditStock({ productId: g.productId, itemName: g.itemName, qty: g.qty, ref: po.number, customer: po.supplierName, by: staffName(req) });
+  const updated = update('purchaseOrders', po.id, { items, deliveries: [{ id: code('GRN'), at, lines: got, note: str(req.body.note, 300), by: staffName(req) }, ...(po.deliveries || [])].slice(0, 100) });
+  const out = poOut(updated);
+  update('purchaseOrders', po.id, { status: out.status });
+  logActivity('Goods received', got.map((g) => `${g.qty} × ${g.itemName}`).join(', '), po.number, po.supplierName, staffName(req));
+  emitRealtime('workspace', 'po:updated', { id: po.id, status: out.status });
+  res.json({ ...out, status: out.status });
+});
+r.post('/purchase-orders/:id/pay', requireManager, (req, res) => {
+  const po = findById('purchaseOrders', req.params.id);
+  if (!po) return res.status(404).json({ error: 'Purchase order not found' });
+  const cur = poOut(po);
+  const amount = round2(num(req.body.amount, 0));
+  if (!(amount > 0)) return res.status(400).json({ error: 'Enter the amount paid.' });
+  if (amount > cur.balanceToPay + 0.01) return res.status(400).json({ error: `Only ${cur.balanceToPay} is left to pay on this order.` });
+  const pay = { id: code('SP'), amount, method: str(req.body.method || 'Bank transfer', 40), at: isoOrEmpty(req.body.date) || new Date().toISOString(), ref: str(req.body.ref, 80), by: staffName(req) };
+  // Older POs tracked only a balance; keep what was already paid as an opening entry.
+  const opening = !po.supplierPayments && num(po.balanceToPay, num(po.amount, 0)) < num(po.amount, 0)
+    ? [{ id: 'opening', amount: round2(num(po.amount, 0) - num(po.balanceToPay, 0)), method: '', at: po.updatedAt || po.createdAt, ref: 'Paid earlier', by: '' }] : [];
+  const updated = update('purchaseOrders', po.id, { supplierPayments: [...opening, ...(po.supplierPayments || []), pay] });
+  const out = poOut(updated);
+  update('purchaseOrders', po.id, { balanceToPay: out.balanceToPay });
+  logActivity('Supplier paid', `${amount}`, po.number, po.supplierName, staffName(req));
+  res.json(out);
+});
+r.patch('/purchase-orders/:id', requireManager, async (req, res, next) => {
   try {
     const po = findById('purchaseOrders', req.params.id);
     if (!po) return res.status(404).json({ error: 'Purchase order not found' });
-    const nextStatus = req.body.status ? str(req.body.status, 30) : po.status;
+    const allowed = ['open', 'part_received', 'received', 'closed', 'cancelled'];
+    const nextStatus = allowed.includes(req.body.status) ? req.body.status : po.status;
     const shouldCreditStock = await atomicPoTransition(
       req.params.id,
       nextStatus,
@@ -642,70 +1053,75 @@ r.patch('/purchase-orders/:id', async (req, res, next) => {
       po
     );
 
+    // "Mark received" receives whatever is still pending on each line.
+    let items = po.items || [];
+    if (shouldCreditStock) {
+      const cur = poOut({ ...po, status: 'open' });
+      items = cur.items.map((it) => {
+        const left = num(it.qty, 0) - num(it.receivedQty, 0);
+        if (left > 0) creditStock({ productId: it.productId, itemName: it.itemName || po.itemsSummary, qty: left, ref: po.number, customer: po.supplierName, by: staffName(req) });
+        return { ...it, receivedQty: num(it.qty, 0) };
+      });
+      logActivity('PO received', po.itemsSummary || po.number, po.number, po.supplierName, staffName(req));
+    }
     const updated = update('purchaseOrders', req.params.id, {
       status: nextStatus,
+      items,
       ...(req.body.balanceToPay != null ? { balanceToPay: num(req.body.balanceToPay, 0) } : {}),
     });
 
-    if (shouldCreditStock) {
-      for (const it of po.items || []) {
-        if (it.qty > 0) {
-          const mv = insert('stockMoves', {
-            item: it.itemName || po.itemsSummary,
-            type: 'in',
-            delta: it.qty,
-            qty: it.qty,
-            balance: it.qty,
-            ref: po.number,
-            customer: po.supplierName,
-            by: req.user?.name || 'Owner',
-            at: new Date().toISOString(),
-          });
-          await upsertRowDirect('stockMoves', mv).catch(() => {});
-        }
-      }
-      logActivity('PO received', po.itemsSummary || po.number, po.number, po.supplierName);
-    }
-
     emitRealtime('workspace', 'po:updated', { id: updated.id, status: updated.status });
-    res.json(updated);
+    res.json(poOut(updated));
   } catch (err) {
     next(err);
   }
 });
 
 // ---- Team ----
-r.get('/team', (_req, res) => res.json(col('team')));
-r.post('/team', (req, res) => {
+const roleOf = (v) => WORKSPACE_ROLES.find((r) => r.toLowerCase() === String(v || '').toLowerCase()) || 'Sales';
+function ownerOrAdmin(req, res, next) {
+  if (!['Owner', 'Admin'].includes(req.staff?.role)) return res.status(403).json({ error: 'Only the owner or an admin can change this.' });
+  next();
+}
+const teamOut = (m) => ({ ...m, role: roleOf(m.role), canSeeSupplierCost: ['Owner', 'Admin', 'Manager'].includes(roleOf(m.role)) });
+r.get('/team', (_req, res) => res.json(col('team').map(teamOut)));
+r.post('/team', ownerOrAdmin, (req, res) => {
   const name = str(req.body.name, 100);
   const email = str(req.body.email, 120).toLowerCase();
-  if (!name || !email) return res.status(400).json({ error: 'Name and email are required' });
-  const role = str(req.body.role || 'Sales', 40);
+  if (!name || !/^\S+@\S+\.\S+$/.test(email)) return res.status(400).json({ error: 'Name and a valid email are required' });
+  if (col('team').some((m) => String(m.email).toLowerCase() === email)) return res.status(409).json({ error: 'This email is already on the team.' });
+  const role = roleOf(req.body.role);
+  if (role === 'Owner' && req.staff?.role !== 'Owner') return res.status(403).json({ error: 'Only the owner can add another owner.' });
   const row = insert('team', {
     name,
     email,
     phone: str(req.body.phone, 30),
+    whatsapp: str(req.body.whatsapp || req.body.phone, 30),
     role,
-    canSeeSupplierCost: role === 'Designer' ? false : req.body.canSeeSupplierCost !== false,
     active: true,
   });
-  logActivity('Team member added', name, role);
-  res.json(row);
+  logActivity('Team member added', name, role, '', staffName(req));
+  res.json(teamOut(row));
 });
-r.patch('/team/:id', (req, res) => {
-  const updated = update('team', req.params.id, {
-    ...(req.body.role ? { role: str(req.body.role, 40) } : {}),
+r.patch('/team/:id', ownerOrAdmin, (req, res) => {
+  const cur = findById('team', req.params.id);
+  if (!cur) return res.status(404).json({ error: 'Team member not found' });
+  const patch = {
+    ...(req.body.role ? { role: roleOf(req.body.role) } : {}),
     ...(req.body.phone != null ? { phone: str(req.body.phone, 30) } : {}),
+    ...(req.body.whatsapp != null ? { whatsapp: str(req.body.whatsapp, 30) } : {}),
     ...(req.body.name != null ? { name: str(req.body.name, 100) } : {}),
     ...(req.body.active != null ? { active: !!req.body.active } : {}),
-    ...(req.body.canSeeSupplierCost != null ? { canSeeSupplierCost: !!req.body.canSeeSupplierCost } : {}),
-  });
-  if (!updated) return res.status(404).json({ error: 'Team member not found' });
-  res.json(updated);
+  };
+  const owners = col('team').filter((m) => roleOf(m.role) === 'Owner' && m.active !== false);
+  const losingOwner = roleOf(cur.role) === 'Owner' && ((patch.role && patch.role !== 'Owner') || patch.active === false);
+  if (losingOwner && owners.length <= 1 && !col('admins').some((a) => a.role === 'owner' && a.active !== false)) return res.status(400).json({ error: 'Keep at least one active owner.' });
+  if ((patch.role === 'Owner' || roleOf(cur.role) === 'Owner') && req.staff?.role !== 'Owner') return res.status(403).json({ error: 'Only the owner can change an owner.' });
+  res.json(teamOut(update('team', cur.id, patch)));
 });
 
 // ---- Workspace Settings (all tabs + Retail ON/OFF) ----
-r.put('/settings', (req, res) => {
+r.put('/settings', ownerOrAdmin, (req, res) => {
   const patch = {};
   const strKeys = ['workspaceName', 'workspaceInitials', 'brandColor', 'logoUrl', 'publicWebUrl', 'storeName', 'contactPerson', 'whatsapp', 'email', 'gstin', 'address', 'country', 'currency', 'numberStyle', 'taxLabel', 'taxName', 'quoteTerms', 'bankDetails', 'upiId', 'invoiceTerms'];
   for (const k of strKeys) {
@@ -714,7 +1130,7 @@ r.put('/settings', (req, res) => {
   if (patch.workspaceInitials) patch.workspaceInitials = patch.workspaceInitials.toUpperCase().slice(0, 4);
   if (patch.gstin) patch.gstin = patch.gstin.toUpperCase();
 
-  for (const k of ['retailEnabled', 'cgstSgst', 'roundOff', 'trackStock', 'productionTracking', 'combineVariantsForSlabs']) {
+  for (const k of ['retailEnabled', 'cgstSgst', 'roundOff', 'trackStock', 'productionTracking', 'combineVariantsForSlabs', 'watermarkPhotos', 'clientMockups', 'designersSeeContact']) {
     if (typeof req.body[k] === 'boolean') patch[k] = req.body[k];
   }
   for (const k of ['businessDiscount', 'resellerDiscount', 'gstRate', 'quoteValidityDays', 'samplePickupDays', 'sampleOverdueDays', 'paymentDueDays']) {
@@ -753,6 +1169,124 @@ r.post('/backup', async (_req, res, next) => {
   } catch (err) {
     next(err);
   }
+});
+
+// ---- Products: list for the team, edit ----
+r.get('/products', (req, res) => {
+  const managers = canSeeCosts(req.staff);
+  let list = col('products').map((p) => workspaceProduct(p, managers));
+  const q = str(req.query.q, 80).toLowerCase();
+  if (q) list = list.filter((p) => `${p.name} ${p.sku} ${p.model || ''} ${(p.tags || []).join(' ')} ${(p.replyCodes || []).join(' ')}`.toLowerCase().includes(q));
+  if (req.query.status === 'active') list = list.filter((p) => p.active !== false);
+  if (req.query.status === 'inactive') list = list.filter((p) => p.active === false);
+  if (req.query.categoryId) list = list.filter((p) => p.categoryId === req.query.categoryId);
+  const price = (p) => num([...(p.tiers || [])].sort((a, b) => a.min - b.min)[0]?.price, 0);
+  const sorters = {
+    newest: (a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0),
+    name: (a, b) => a.name.localeCompare(b.name), name_desc: (a, b) => b.name.localeCompare(a.name),
+    price_asc: (a, b) => price(a) - price(b), price_desc: (a, b) => price(b) - price(a),
+    stock_desc: (a, b) => num(b.stock, 0) - num(a.stock, 0), stock_asc: (a, b) => num(a.stock, 0) - num(b.stock, 0),
+  };
+  list.sort(sorters[req.query.sort] || sorters.newest);
+  res.json(list);
+});
+r.patch('/products/:id', (req, res) => {
+  const p = findById('products', req.params.id);
+  if (!p) return res.status(404).json({ error: 'Product not found' });
+  const b = req.body || {};
+  const patch = productExtras(b, { canSeeCosts: canSeeCosts(req.staff) });
+  for (const [k, n] of [['name', 160], ['short', 240], ['description', 3000], ['unitLabel', 20], ['turnaround', 80]]) if (b[k] != null && str(b[k], n)) patch[k] = str(b[k], n);
+  if (b.sku != null) {
+    const sku = str(b.sku, 60);
+    if (sku && col('products').some((x) => x.id !== p.id && String(x.sku || '').toLowerCase() === sku.toLowerCase())) return res.status(409).json({ error: 'That SKU is already in use.' });
+    if (sku) patch.sku = sku;
+  }
+  if (b.categoryId != null) {
+    if (!col('categories').some((c) => c.id === b.categoryId)) return res.status(400).json({ error: 'Pick a valid category.' });
+    patch.categoryId = b.categoryId;
+  }
+  for (const k of ['active', 'featured', 'trackStock']) if (b[k] != null) patch[k] = !!b[k];
+  if (b.lowStock != null) patch.lowStock = Math.max(0, Math.floor(num(b.lowStock, 0)));
+  if (Array.isArray(b.images)) patch.images = b.images.filter((x) => typeof x === 'string' && x.trim()).slice(0, 12).map((x) => str(x, 500));
+  if (Array.isArray(b.tiers) && b.tiers.length) {
+    const tiers = b.tiers.map((t) => ({ min: Math.floor(num(t?.min, 0)), price: num(t?.price, -1) })).filter((t) => t.min >= 1 && t.price >= 0).sort((x, y) => x.min - y.min);
+    if (!tiers.length || tiers.some((t, i) => i && t.min === tiers[i - 1].min)) return res.status(400).json({ error: 'Price slabs need different quantities of 1 or more and a price.' });
+    patch.tiers = tiers; patch.quantities = tiers.map((t) => t.min);
+  }
+  // Stock correction is logged in the ledger, never set silently.
+  if (b.stock != null && Number.isInteger(Number(b.stock)) && Number(b.stock) >= 0 && Number(b.stock) !== num(p.stock, 0)) {
+    const next = Number(b.stock);
+    patch.stock = next;
+    insert('stockMoves', { item: p.name, productId: p.id, type: next > num(p.stock, 0) ? 'in' : 'out', delta: next - num(p.stock, 0), qty: Math.abs(next - num(p.stock, 0)), balance: next, reason: str(b.stockReason, 120) || 'Stock correction', ref: p.sku, by: staffName(req), at: new Date().toISOString() });
+  }
+  const updated = update('products', p.id, patch);
+  logActivity('Product updated', updated.name, updated.sku, '', staffName(req));
+  res.json(workspaceProduct(updated, canSeeCosts(req.staff)));
+});
+
+// ---- Catalogue links: public links per kind of product (Diaries, Pens, Diwali gifts…) ----
+const linkOut = (l) => ({ ...l, productCount: linkProductsFor(l).length });
+function linkFields(b) {
+  const out = {};
+  if (b.name != null) out.name = str(b.name, 80);
+  if (b.intro != null) out.intro = str(b.intro, 400);
+  for (const k of ['categoryIds', 'tags', 'productIds']) if (Array.isArray(b[k])) out[k] = b[k].map((x) => str(x, 60)).filter(Boolean).slice(0, 200);
+  if (b.active != null) out.active = !!b.active;
+  if (b.showPrices != null) out.showPrices = !!b.showPrices;
+  return out;
+}
+r.get('/catalogue-links', (_req, res) => res.json(col('catalogueLinks').map(linkOut)));
+r.post('/catalogue-links', (req, res) => {
+  const f = linkFields(req.body || {});
+  if (!f.name) return res.status(400).json({ error: 'Give the link a name, e.g. Diwali gifts.' });
+  const base = slugify(f.name) || 'catalogue';
+  const slug = col('catalogueLinks').some((l) => l.slug === base) ? `${base}-${Date.now().toString(36).slice(-4)}` : base;
+  const row = insert('catalogueLinks', { categoryIds: [], tags: [], productIds: [], intro: '', showPrices: true, active: true, views: 0, enquiries: 0, ...f, slug });
+  logActivity('Catalogue link created', row.name, row.slug, '', staffName(req));
+  res.json(linkOut(row));
+});
+r.patch('/catalogue-links/:id', (req, res) => {
+  const updated = update('catalogueLinks', req.params.id, linkFields(req.body || {}));
+  if (!updated) return res.status(404).json({ error: 'Link not found' });
+  res.json(linkOut(updated));
+});
+r.delete('/catalogue-links/:id', (req, res) => res.json({ ok: remove('catalogueLinks', req.params.id) }));
+
+// ---- Follow-ups (from leads) ----
+r.get('/follow-ups', (req, res) => {
+  const mine = req.query.scope !== 'everyone';
+  const me = staffId(req);
+  const startToday = new Date(); startToday.setHours(0, 0, 0, 0);
+  const endToday = new Date(startToday.getTime() + dayMs);
+  const leads = col('leads').map(leadOut).filter((l) => !['won', 'lost'].includes(l.stage) && (!mine || (l.ownerId || '') === me));
+  const pending = leads.filter((l) => l.nextFollowUp).sort((a, b) => new Date(a.nextFollowUp) - new Date(b.nextFollowUp));
+  const doneToday = col('leads').reduce((a, l) => a + (l.followUpsDone || []).filter((x) => new Date(x.at) >= startToday && (!mine || x.by === me)).length, 0);
+  res.json({
+    overdue: pending.filter((l) => new Date(l.nextFollowUp) < startToday),
+    today: pending.filter((l) => new Date(l.nextFollowUp) >= startToday && new Date(l.nextFollowUp) < endToday),
+    upcoming: pending.filter((l) => new Date(l.nextFollowUp) >= endToday),
+    doneToday,
+  });
+});
+
+// ---- Reports: stock ledger + activity log with dates, search and CSV ----
+r.get('/reports/filtered', (req, res) => {
+  const range = periodRange({ period: 'custom', from: req.query.from, to: req.query.to });
+  const q = str(req.query.q, 80).toLowerCase();
+  const match = (o) => !q || Object.values(o).some((v) => typeof v === 'string' && v.toLowerCase().includes(q));
+  const moves = col('stockMoves').filter((m) => inRange(m.at || m.createdAt, range) && match(m)).sort((a, b) => new Date(b.at || b.createdAt) - new Date(a.at || a.createdAt));
+  const acts = col('activities').filter((a) => inRange(a.at || a.createdAt, range) && match(a)).sort((a, b) => new Date(b.at || b.createdAt) - new Date(a.at || a.createdAt));
+  const totalIn = moves.filter((m) => num(m.delta, m.qty) > 0 && m.type !== 'out').reduce((a, m) => a + Math.abs(num(m.delta ?? m.qty, 0)), 0);
+  const totalOut = moves.filter((m) => num(m.delta, 0) < 0 || m.type === 'out').reduce((a, m) => a + Math.abs(num(m.delta ?? m.qty, 0)), 0);
+  const esc = (v) => { const t = String(v ?? ''); return /[",\n]/.test(t) || /^[=+\-@]/.test(t) ? `"${t.replace(/^([=+\-@])/, "'$1").replace(/"/g, '""')}"` : t; };
+  const csv = (rows) => rows.map((r) => r.map(esc).join(',')).join('\n');
+  res.json({
+    stockMoves: moves.slice(0, 1000), activities: acts.slice(0, 1000), totalIn, totalOut,
+    csv: req.query.csv === '1' ? {
+      ledger: csv([['Date', 'Item', 'Type', 'Qty', 'Balance', 'Reference', 'Customer', 'By'], ...moves.map((m) => [m.at || m.createdAt, m.item, m.type, m.delta ?? m.qty, m.balance, m.ref, m.customer, m.by])]),
+      activity: csv([['Date', 'Action', 'Item', 'Reference', 'Customer', 'By'], ...acts.map((a) => [a.at || a.createdAt, a.action, a.item, a.ref, a.customer, a.by])]),
+    } : undefined,
+  });
 });
 
 export default r;

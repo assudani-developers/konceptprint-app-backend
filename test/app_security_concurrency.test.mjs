@@ -66,6 +66,34 @@ test('Koncept App Backend Security, RBAC, Concurrency & Reliability Suite', { sk
   assert.equal(health.ok, true);
   assert.equal(health.postgres, true);
 
+  // Workspace APIs are team-only: sign in once with the seeded owner account.
+  const ownerLogin = await (await fetch(`${BASE}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: process.env.ADMIN_EMAIL || 'admin@konceptprint.in', password: process.env.ADMIN_PASSWORD || 'Admin@123' }),
+  })).json();
+  assert.ok(ownerLogin.token, 'owner can log in');
+  assert.equal(ownerLogin.user.workspaceRole, 'Owner');
+  const AUTH = { Authorization: `Bearer ${ownerLogin.token}` };
+
+  await t.test('0. Workspace, WhatsApp and showcase admin APIs refuse visitors without a team login', async () => {
+    for (const path of ['/api/workspace', '/api/workspace/suppliers', '/api/wa/contacts', '/api/showcases']) {
+      const res = await fetch(`${BASE}${path}`);
+      assert.equal(res.status, 401, path);
+    }
+    const customer = await (await fetch(`${BASE}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Shopper', email: `shopper${testRunId}@example.com`, password: 'secret12' }),
+    })).json();
+    assert.equal(customer.user.workspaceRole, null);
+    const asCustomer = await fetch(`${BASE}/api/workspace`, { headers: { Authorization: `Bearer ${customer.token}` } });
+    assert.equal(asCustomer.status, 403);
+    const ws = await (await fetch(`${BASE}/api/workspace`, { headers: AUTH })).json();
+    assert.equal(ws.me.role, 'Owner');
+    assert.equal(ws.me.canSeeCosts, true);
+  });
+
   await t.test('1. CORS allowlist & Helmet headers work for mobile app and allowed web origins', async () => {
     const mobile = await fetch(`${BASE}/api/settings`);
     assert.equal(mobile.status, 200);
@@ -76,7 +104,7 @@ test('Koncept App Backend Security, RBAC, Concurrency & Reliability Suite', { sk
   });
 
   await t.test('2. PostgreSQL RBAC tables & WebP stock image assets served standalone', async () => {
-    const rolesRes = await fetch(`${BASE}/api/workspace/roles`);
+    const rolesRes = await fetch(`${BASE}/api/workspace/roles`, { headers: AUTH });
     assert.equal(rolesRes.status, 200);
     const rolesJson = await rolesRes.json();
     assert.equal(rolesJson.roles.length, 6);
@@ -121,12 +149,12 @@ test('Koncept App Backend Security, RBAC, Concurrency & Reliability Suite', { sk
   await t.test('5. PO atomic FOR UPDATE lock prevents duplicate stockMoves on concurrent double-taps', async () => {
     const sup = await (await fetch(`${BASE}/api/workspace/suppliers`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...AUTH },
       body: JSON.stringify({ name: 'Test Mill', city: 'Jaipur' }),
     })).json();
     const po = await (await fetch(`${BASE}/api/workspace/purchase-orders`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...AUTH },
       body: JSON.stringify({
         supplierId: sup.id,
         items: [{ itemName: 'Kraft Box', qty: 40, unit: 'pcs', rate: 25, gstPct: 18 }],
@@ -137,13 +165,13 @@ test('Koncept App Backend Security, RBAC, Concurrency & Reliability Suite', { sk
       Array.from({ length: 10 }, () =>
         fetch(`${BASE}/api/workspace/purchase-orders/${po.id}`, {
           method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...AUTH },
           body: JSON.stringify({ status: 'received' }),
         }).then((r) => r.status)
       )
     );
     assert.ok(hits.every((s) => s === 200));
-    const ledger = await (await fetch(`${BASE}/api/workspace/reports/ledger`)).json();
+    const ledger = await (await fetch(`${BASE}/api/workspace/reports/ledger`, { headers: AUTH })).json();
     const poMoves = (ledger.stockMoves || []).filter((m) => m.ref === po.number);
     assert.equal(poMoves.length, 1);
   });
@@ -160,7 +188,7 @@ test('Koncept App Backend Security, RBAC, Concurrency & Reliability Suite', { sk
     }
     assert.equal(saw429, true);
 
-    const bk = await (await fetch(`${BASE}/api/workspace/backup`, { method: 'POST' })).json();
+    const bk = await (await fetch(`${BASE}/api/workspace/backup`, { method: 'POST', headers: AUTH })).json();
     assert.equal(bk.ok, true);
     const full = path.join(backupDir, bk.file);
     assert.equal(fs.existsSync(full), true);

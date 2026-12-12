@@ -20,9 +20,11 @@ import showcaseRoutes from './routes/showcases.js';
 import quoteRoutes from './routes/quotes.js';
 import orderRoutes from './routes/orders.js';
 import workspaceRoutes from './routes/workspace.js';
+import { requireStaff } from './lib/auth.js';
 import { createWaRouter, createWaWebhookRouter } from './routes/wa.js';
 import uploadRoutes, { UPLOAD_DIR } from './routes/uploads.js';
 import { renderShowcasePage } from './lib/showcasePage.js';
+import { createCatalogueRouter } from './lib/cataloguePage.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SHARED_UPLOADS = path.join(__dirname, '..', 'website-backend', 'uploads');
@@ -64,6 +66,7 @@ if (fs.existsSync(SHARED_UPLOADS)) {
 app.get('/', (_req, res) => res.json({ service: 'Koncept Print App Backend', health: '/api/health' }));
 app.get('/showcase/:slug', renderShowcasePage);
 app.get('/board/:slug', renderShowcasePage);
+app.use(createCatalogueRouter());
 app.get('/api/health', async (_req, res) => {
   let dbOk = false;
   try {
@@ -86,8 +89,8 @@ app.use('/api', catalogRoutes);
 app.use('/api/showcases', showcaseRoutes);
 app.use('/api/quotes', quoteRoutes);
 app.use('/api/orders', orderRoutes);
-app.use('/api/workspace', workspaceRoutes);
-app.use('/api/wa', createWaRouter());
+app.use('/api/workspace', requireStaff, workspaceRoutes);
+app.use('/api/wa', requireStaff, createWaRouter());
 app.use('/api/webhook/whatsapp', createWaWebhookRouter());
 app.use('/api/uploads', uploadRoutes);
 
