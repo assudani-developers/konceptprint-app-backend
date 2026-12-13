@@ -10,7 +10,21 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { loadDb, col, insert, flush, close, slugify } from '../lib/db.js';
-import { buildNewProduct } from '../routes/workspace.js';
+
+// Same product shape the workspace "New product" form saves (kept here so the script also runs on an older backend).
+function buildProduct(p, slug, sku, categoryId) {
+  const cut = (v, n) => (typeof v === 'string' ? v.trim().slice(0, n) : '');
+  const tiers = (p.tiers || []).map((t) => ({ min: Math.max(1, Math.floor(Number(t.min) || 1)), price: Math.max(0, Number(t.price) || 0) })).sort((a, b) => a.min - b.min);
+  if (!tiers.length) return { error: 'no price' };
+  return { product: {
+    name: cut(p.name, 160), slug, sku: sku || `KP-${Math.floor(100000 + Math.random() * 900000)}`, categoryId,
+    short: cut(p.short, 240), description: cut(p.description, 3000), unitLabel: cut(p.unitLabel, 20) || 'pcs',
+    turnaround: cut(p.turnaround, 80) || '3–5 business days', images: (p.images || []).slice(0, 12),
+    highlights: (p.highlights || []).filter((x) => typeof x === 'string').slice(0, 20), options: (p.options || []).slice(0, 20), sizes: [],
+    quantities: tiers.map((t) => t.min), tiers, art: 'card', tint: '#EDE7DD', active: true, featured: false, corporate: true,
+    trackStock: false, gstStock: 0, nonGstStock: 0, stock: 0, lowStock: 0, blankEnabled: false, blankTiers: [],
+  } };
+}
 
 const dry = process.argv.includes('--dry');
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -41,10 +55,7 @@ for (const p of data.products) {
   const sku = p.sku && !products.some((x) => String(x.sku || '').toLowerCase() === p.sku.toLowerCase()) ? p.sku : '';
   let slug = slugify(p.name);
   if (products.some((x) => x.slug === slug)) slug = `${slug}-${p.websiteId}`;
-  const built = buildNewProduct({
-    name: p.name, slug, sku, categoryId: cat.id, short: p.short, description: p.description, unitLabel: p.unitLabel,
-    turnaround: p.turnaround, images: p.images, options: p.options, highlights: p.highlights, tiers: p.tiers, stock: 0,
-  }, dry ? col('categories') : undefined);
+  const built = buildProduct(p, slug, sku, cat.id);
   if (built.error) { skipped.push(`${p.name}: ${built.error}`); continue; }
   const row = { ...built.product, mrp: p.mrp ?? undefined, tags: p.tags || [], taxInclusive: p.taxInclusive !== false, websiteId: p.websiteId, source: 'website' };
   if (dry) { console.log(`+ ${cat.name} · ${p.name} · ₹${p.tiers[0].price}`); col('products').push({ ...row }); } else insert('products', row);
