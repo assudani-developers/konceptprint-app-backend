@@ -286,8 +286,10 @@ test('Koncept App Backend Security, RBAC, Concurrency & Reliability Suite', { sk
     const html = await (await fetch(`${BASE}/board/${scRes.slug}`)).text();
     assert.ok(html.includes('id="mockCanvas"'));
     assert.ok(html.includes('saveClientMockup'));
-    assert.ok(html.includes('Instrument Serif'));
-    assert.ok(html.includes('class="topbar"'));
+    assert.ok(html.includes('class="top"'));
+    assert.ok(html.includes('/board-assets/board.css'));
+    const css = await (await fetch(`${BASE}/board-assets/board.css`)).text();
+    assert.ok(css.includes("font-family:'Inter'"));
     const catHtml = await (await fetch(`${BASE}/c/full`)).text();
     assert.ok(catHtml.includes('Instrument Serif'));
     assert.ok(catHtml.includes('class="topbar"'));

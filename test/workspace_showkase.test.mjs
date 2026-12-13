@@ -267,6 +267,19 @@ test('Showkase-style workspace features', { skip: SKIP_REASON }, async (t) => {
     q = (await call('PATCH', `/api/showcases/${sc.slug}`, { quoteStatus: 'approved', approvedBy: 'Rohit Kumar', poNumber: 'PO-77', approvalNote: 'Deliver to reception', approvalFiles: [{ url: '/uploads/abc-po.pdf', name: 'PO.pdf' }, { url: 'https://evil.example/x.pdf', name: 'bad' }] })).body;
     assert.deepEqual((q.approvalFiles || q.showcase?.approvalFiles || []).map((f) => f.name), ['PO.pdf']);
     assert.equal(q.approvalNote, 'Deliver to reception');
+    // After approval the client can still send files / a note, approve mockups, and their time on the link is counted.
+    q = (await call('PATCH', `/api/showcases/${sc.slug}`, { clientRequest: { message: 'Logo attached', files: [{ url: '/uploads/logo-x.png', name: 'logo.png' }, { url: '/etc/passwd', name: 'x' }] } })).body;
+    assert.equal(q.clientRequests[0].message, 'Logo attached');
+    assert.deepEqual(q.clientRequests[0].files.map((f) => f.name), ['logo.png']);
+    assert.ok(q.approvalFiles.some((f) => f.name === 'logo.png'));
+    q = (await call('PATCH', `/api/showcases/${sc.slug}`, { addSeconds: 500 })).body;
+    assert.equal(q.secondsSpent, 60);
+    q = (await call('PATCH', `/api/showcases/${sc.slug}`, { seenIds: [q.products[0].id, 'not-on-board'] })).body;
+    assert.deepEqual(q.seenIds, [q.products[0].id]);
+    q = (await call('PATCH', `/api/showcases/${sc.slug}`, { mockupDecision: { productId: q.shortlist[0].productId, status: 'approved' } })).body;
+    assert.ok(['approved', 'pending', 'client_design', 'changes'].includes(q.shortlist[0].mockupStatus));
+    q = (await call('PATCH', `/api/showcases/${sc.slug}`, { quoteStatus: 'draft' })).body;
+    assert.equal(q.quoteStatus, 'approved', 'a client cannot reopen an approved order');
 
     const base = `/api/workspace/customers/order/${sc.id}`;
     let b = (await call('GET', `${base}/billing`, null, owner)).body;
@@ -338,6 +351,88 @@ test('Showkase-style workspace features', { skip: SKIP_REASON }, async (t) => {
     assert.equal((await call('PATCH', `${base}/lines/0/steps`, { step: 'nope', done: 1 }, owner)).status, 400);
     await call('PATCH', `${base}/deadline`, { deadline: '' }, owner);
 
+    // Client board: "Not for us" takes a product off the shortlist; reviewed counts only products on the board.
+    {
+      const ps = (await call('GET', '/api/workspace/products', null, owner)).body.slice(0, 3).map((p) => p.id);
+      const b = (await call('POST', '/api/showcases', { title: 'TEST board', clientName: 'Asha', productIds: ps }, owner)).body;
+      let x = (await call('PATCH', `/api/showcases/${b.slug}`, { shortlist: [{ productId: ps[0], qty: 5 }, { productId: ps[1], qty: 5 }] })).body;
+      assert.equal(x.shortlist.length, 2);
+      x = (await call('PATCH', `/api/showcases/${b.slug}`, { notForUs: [ps[1], 'elsewhere'] })).body;
+      assert.deepEqual(x.notForUs, [ps[1]]);
+      assert.deepEqual(x.shortlist.map((l) => l.productId), [ps[0]]);
+      // Mockup decisions are ignored for a line without a mockup.
+      x = (await call('PATCH', `/api/showcases/${b.slug}`, { mockupDecision: { productId: ps[0], status: 'approved' } })).body;
+      assert.equal(x.shortlist[0].mockupStatus, 'pending');
+      // The board page is served with its own script and the client's state.
+      const html = await (await fetch(`${BASE}/board/${b.slug}`)).text();
+      assert.match(html, /board-assets\/board\.js/);
+      assert.match(html, /"notForUs":\[/);
+      assert.equal((await fetch(`${BASE}/board-assets/board.js`)).status, 200);
+    }
+
+    // Admin ops copied from Showkase: PO reject / close short / reopen, dispatch delivered / cancel / print,
+    // sample collection and date move, job-work challans, stock overview, close link, duplicate order.
+    {
+      const prods = (await call('GET', '/api/workspace/products', null, owner)).body;
+      const p0 = prods[0];
+      const sup = (await call('POST', '/api/workspace/suppliers', { name: 'TEST Job Worker', phone: '9000000001' }, owner)).body;
+      const po = (await call('POST', '/api/workspace/purchase-orders', { supplierId: sup.id, items: [{ productId: p0.id, itemName: p0.name, qty: 100, rate: 10, gstPct: 0 }] }, owner)).body;
+      let x = (await call('POST', `/api/workspace/purchase-orders/${po.id}/receive`, { lines: [{ index: 0, qty: 60, rejected: 5 }], billNumber: 'B-77' }, owner)).body;
+      assert.equal(x.receivedQty, 60); assert.equal(x.rejectedQty, 5); assert.equal(x.pendingQty, 35); assert.equal(x.deliveries[0].billNumber, 'B-77');
+      assert.equal((await call('PATCH', `/api/workspace/purchase-orders/${po.id}`, { status: 'cancelled' }, owner)).status, 400);
+      x = (await call('PATCH', `/api/workspace/purchase-orders/${po.id}`, { status: 'closed', reason: 'Supplier out of stock' }, owner)).body;
+      assert.equal(x.status, 'closed'); assert.equal(x.closeReason, 'Supplier out of stock');
+      x = (await call('PATCH', `/api/workspace/purchase-orders/${po.id}`, { status: 'open' }, owner)).body;
+      assert.equal(x.status, 'part_received');
+
+      const d = (await call('POST', '/api/workspace/dispatches', { clientName: 'TEST Co', items: [{ name: 'Mug', qty: 10 }, { name: 'Pen', qty: 3 }], boxes: 2, status: 'shipped' }, owner)).body;
+      x = (await call('PATCH', `/api/workspace/dispatches/${d.id}`, { status: 'delivered', receivedBy: 'Reception', deliveredOn: '2026-12-12' }, owner)).body;
+      assert.equal(x.receivedBy, 'Reception'); assert.ok(x.deliveredAt.startsWith('2026-12-12'));
+      assert.equal((await call('PATCH', `/api/workspace/dispatches/${d.id}`, { status: 'cancelled' }, owner)).status, 400);
+      const link = (await call('POST', '/api/workspace/print-link', { kind: 'labels', id: d.id, size: '4x6', contents: 'box' }, owner)).body.url;
+      const labelsHtml = await (await fetch(link.replace(/^https?:\/\/[^/]+/, BASE))).text();
+      assert.match(labelsHtml, /Box <b>2<\/b> of <b>2<\/b>/);
+      assert.match(labelsHtml, /Mug<\/td><td class="num">× 5/);
+      assert.equal((await fetch(`${BASE}/note/dispatch/${d.id}?t=bad`)).status, 404);
+
+      const sm = (await call('POST', '/api/workspace/samples', { clientName: 'TEST Co', productName: 'Diary', qty: 3 }, owner)).body;
+      assert.equal((await call('PATCH', `/api/workspace/samples/${sm.id}`, { returnDue: '2027-01-30' }, owner)).status, 400);
+      x = (await call('PATCH', `/api/workspace/samples/${sm.id}`, { returnDue: '2027-01-30', reason: 'Client travelling' }, owner)).body;
+      assert.equal(x.dateChanges[0].reason, 'Client travelling');
+      assert.equal((await call('PATCH', `/api/workspace/samples/${sm.id}`, { collect: { back: 1, lost: 1, kept: 0 } }, owner)).status, 400);
+      x = (await call('PATCH', `/api/workspace/samples/${sm.id}`, { collect: { back: 2, lost: 0, kept: 1, damaged: 1, note: 'CEO kept one' } }, owner)).body;
+      assert.equal(x.status, 'back'); assert.deepEqual([x.collection.back, x.collection.kept, x.collection.damaged], [2, 1, 1]);
+
+      const jw = (await call('POST', '/api/workspace/job-work', { supplierId: sup.id, purpose: 'Laser engraving', lines: [{ name: 'Steel bottle', qty: 50, value: 120, hsn: '7323' }] }, owner)).body;
+      assert.match(jw.challanNumber, /^JW/); assert.equal(jw.qtyOut, 50); assert.equal(jw.value, 6000);
+      assert.equal((await call('POST', `/api/workspace/job-work/${jw.id}/return`, { lines: [{ index: 0, good: 51 }] }, owner)).status, 400);
+      x = (await call('POST', `/api/workspace/job-work/${jw.id}/return`, { lines: [{ index: 0, good: 45, rejected: 2 }], theirChallan: 'T-9' }, owner)).body;
+      assert.deepEqual([x.qtyBack, x.qtyRejected, x.qtyOut, x.status], [45, 2, 3, 'open']);
+      assert.equal((await call('PATCH', `/api/workspace/job-work/${jw.id}`, { status: 'cancelled' }, owner)).status, 400);
+      x = (await call('DELETE', `/api/workspace/job-work/${jw.id}/return/${x.returns[0].id}`, null, owner)).body;
+      assert.equal(x.qtyOut, 50);
+      x = (await call('POST', `/api/workspace/job-work/${jw.id}/return`, { lines: [{ index: 0, good: 50 }] }, owner)).body;
+      assert.equal(x.status, 'back');
+      const jwNote = await (await fetch((await call('POST', '/api/workspace/print-link', { kind: 'jobwork', id: jw.id }, owner)).body.url.replace(/^https?:\/\/[^/]+/, BASE))).text();
+      assert.match(jwNote, /Job-work challan/); assert.match(jwNote, /7323/);
+
+      const st = (await call('GET', '/api/workspace/stock', null, owner)).body;
+      assert.ok(st.rows.length > 0 && st.totals && Array.isArray(st.moves));
+      assert.ok(st.rows.every((r) => r.available === (st.deductOnConfirm ? r.stock : r.stock - r.onOrders)));
+
+      const b = (await call('POST', '/api/showcases', { clientName: 'TEST Dup', productIds: [p0.id, prods[1].id], customPrices: { [p0.id]: 99 } }, owner)).body;
+      const dup = (await call('POST', `/api/showcases/${b.slug}/duplicate`, { prices: 'today', title: 'Repeat order' }, owner)).body;
+      assert.equal(dup.title, 'Repeat order'); assert.equal(dup.products, 2); assert.deepEqual(dup.customPrices, {}); assert.notEqual(dup.slug, b.slug);
+      const keep = (await call('POST', `/api/showcases/${b.slug}/duplicate`, {}, owner)).body;
+      assert.equal(keep.customPrices[p0.id], 99);
+      await call('PATCH', `/api/showcases/${b.slug}`, { linkClosed: true }, owner);
+      const closed = await fetch(`${BASE}/board/${b.slug}`);
+      assert.equal(closed.status, 410); assert.match(await closed.text(), /This showcase has been closed/);
+      assert.equal((await call('PATCH', `/api/showcases/${b.slug}`, { shortlist: [{ productId: p0.id, qty: 1 }] })).status, 410);
+      x = (await call('PATCH', `/api/showcases/${b.slug}`, { linkClosed: false }, owner)).body;
+      assert.equal(x.linkClosed, false);
+    }
+
     // Gift box builder: a client picks per slot from the public link; it becomes a build and a lead.
     const gbProducts = (await call('GET', '/api/workspace/products', null, owner)).body.slice(0, 3);
     const gb = (await call('POST', '/api/workspace/gift-boxes', { name: 'TEST Diwali box', minQty: 10, basePackaging: 100, slots: [
@@ -393,5 +488,54 @@ test('Showkase-style workspace features', { skip: SKIP_REASON }, async (t) => {
     assert.equal(d.vehicleNumber, 'MH12AB1234');
     assert.equal(d.ewayBill, '1234 5678 9012');
     assert.equal(d.warnings.length, 1);
+  });
+
+  await t.test('play store compliance: hosted policies, data safety & account deletion', async () => {
+    const idx = await call('GET', '/api/policies');
+    assert.equal(idx.status, 200);
+    assert.ok(idx.body.urls?.privacyPolicyUrl?.endsWith('/privacy-policy'));
+    assert.ok(idx.body.urls?.accountDeletionUrl?.endsWith('/account-deletion'));
+    assert.ok(idx.body.policies.some((p) => p.slug === 'privacy-policy'));
+    assert.ok(idx.body.policies.some((p) => p.slug === 'account-deletion'));
+    assert.ok(idx.body.policies.some((p) => p.slug === 'data-safety'));
+
+    const privJson = await call('GET', '/api/policies/privacy');
+    assert.equal(privJson.status, 200);
+    assert.equal(privJson.body.slug, 'privacy-policy');
+    assert.ok(privJson.body.renderedBody.includes('Data we collect'));
+
+    const privHtml = await fetch(`${BASE}/privacy-policy`);
+    assert.equal(privHtml.status, 200);
+    assert.match(await privHtml.text(), /Privacy policy/i);
+
+    const delHtml = await fetch(`${BASE}/account-deletion`);
+    assert.equal(delHtml.status, 200);
+    assert.match(await delHtml.text(), /Request Account/i);
+
+    // Register a customer, export data, verify wrong password deletion fails, then delete with right password
+    const email = `play-del-${Date.now()}@example.com`;
+    const reg = await call('POST', '/api/auth/register', { name: 'Play User', email, phone: '9829012345', password: 'PlayUser@123' });
+    assert.equal(reg.status, 200);
+    const tok = reg.body.token;
+
+    const exp = await call('GET', '/api/auth/export-data', null, tok);
+    assert.equal(exp.status, 200);
+    assert.equal(exp.body.profile.email, email);
+
+    const badDel = await call('POST', '/api/auth/delete-account', { password: 'wrong' }, tok);
+    assert.equal(badDel.status, 401);
+
+    const okDel = await call('POST', '/api/auth/delete-account', { password: 'PlayUser@123' }, tok);
+    assert.equal(okDel.status, 200);
+    assert.equal(okDel.body.deleted, true);
+
+    // Revoked/deleted user token can no longer access /api/auth/me or log back in
+    assert.equal((await call('GET', '/api/auth/me', null, tok)).status, 401);
+    assert.equal((await call('POST', '/api/auth/login', { email, password: 'PlayUser@123' })).status, 401);
+
+    // Web deletion request form works
+    const webReq = await call('POST', '/api/auth/account-deletion-request', { identifier: 'delete-me@example.com', reason: 'Testing Play Store web deletion' });
+    assert.equal(webReq.status, 200);
+    assert.equal(webReq.body.ok, true);
   });
 });

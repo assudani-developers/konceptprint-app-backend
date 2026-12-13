@@ -380,4 +380,119 @@ r.post('/wishlist/:productId', requireUser, (req, res) => {
   res.json([...list]);
 });
 
+function anonymizeUserAccount(user) {
+  const archivedAt = new Date().toISOString();
+  const tombstoneEmail = `deleted-${user.id}@deleted.invalid`;
+  update('users', user.id, {
+    name: 'Deleted User',
+    email: tombstoneEmail,
+    loginId: '',
+    phone: '',
+    company: '',
+    gstin: '',
+    addresses: [],
+    wishlist: [],
+    twoFactorEnabled: false,
+    active: false,
+    deletedAt: archivedAt,
+  });
+  for (const rRow of [...col('resets')]) {
+    if (rRow.actorId === user.id) remove('resets', rRow.id);
+  }
+  return archivedAt;
+}
+
+r.get('/export-data', requireUser, (req, res) => {
+  const myOrders = col('orders')
+    .filter((o) => o.userId === req.user.id || (o.address?.email && String(o.address.email).toLowerCase() === String(req.user.email || '').toLowerCase()))
+    .map((o) => ({
+      number: o.number,
+      status: o.status,
+      total: o.total,
+      paymentStatus: o.paymentStatus,
+      createdAt: o.createdAt,
+      items: o.items,
+    }));
+  res.json({
+    exportedAt: new Date().toISOString(),
+    profile: withRole(req.user),
+    orders: myOrders,
+  });
+});
+
+async function handleDeleteAccount(req, res) {
+  const t = readTokenFromReq(req);
+  if (!t || (await isTokenRevoked(t.jti))) {
+    return res.status(401).json({ error: 'Please log in to continue.' });
+  }
+  if (t.role === 'staff') {
+    return res.status(403).json({ error: 'Workspace owner accounts cannot be self-deleted from the app. Transfer ownership or manage team members inside Settings.' });
+  }
+  const u = findById('users', t.sub);
+  if (!u || u.active === false) {
+    return res.status(401).json({ error: 'Please log in to continue.' });
+  }
+  const pw = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (!pw || !u.passwordHash || !bcrypt.compareSync(pw, u.passwordHash)) {
+    return res.status(401).json({ error: 'Enter your current password to confirm account deletion.' });
+  }
+  const deletedAt = anonymizeUserAccount(u);
+  await revokeRequestToken(req);
+  res.json({ ok: true, deleted: true, deletedAt });
+}
+
+r.post('/delete-account', handleDeleteAccount);
+r.delete('/account', handleDeleteAccount);
+
+r.post('/account-deletion-request', otpLimiter, async (req, res) => {
+  const identifier = clean(req.body?.identifier || req.body?.email || req.body?.loginId).toLowerCase();
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  const reason = clean(req.body?.reason).slice(0, 300);
+
+  if (!identifier || (identifier.includes('@') ? !/^\S+@\S+\.\S+$/.test(identifier) : !/^[a-z0-9._-]{3,64}$/.test(identifier))) {
+    return res.status(400).json({ error: 'Enter a valid registered email address or Login ID.' });
+  }
+
+  const u = findLogin(identifier);
+  if (u && u.active !== false && password && u.passwordHash && bcrypt.compareSync(password, u.passwordHash)) {
+    const deletedAt = anonymizeUserAccount(u);
+    insert('deletionRequests', {
+      identifier,
+      userId: u.id,
+      reason,
+      status: 'completed',
+      completedAt: deletedAt,
+    });
+    return res.json({
+      ok: true,
+      deletedImmediately: true,
+      message: 'Your account and personal data have been permanently deleted and anonymized.',
+    });
+  }
+
+  const reqDoc = insert('deletionRequests', {
+    identifier,
+    userId: u?.id || null,
+    reason,
+    status: 'pending',
+    requestedAt: new Date().toISOString(),
+  });
+
+  const target = getSettings().grievanceEmail || getSettings().email;
+  if (target) {
+    sendEmail({
+      to: target,
+      subject: `Account deletion request — ${identifier}`,
+      text: `Account deletion request received.\nIdentifier: ${identifier}\nRequest ID: ${reqDoc.id}\nReason: ${reason || 'Not specified'}\nAction required: verify identity and complete deletion within 7 working days.`,
+    }).catch(() => {});
+  }
+
+  res.json({
+    ok: true,
+    deletedImmediately: false,
+    requestId: reqDoc.id,
+    message: 'Your account deletion request has been submitted. Our privacy team will verify and process it within 7 working days.',
+  });
+});
+
 export default r;

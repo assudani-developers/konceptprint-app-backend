@@ -26,7 +26,9 @@ import { createWaRouter, createWaWebhookRouter } from './routes/wa.js';
 import uploadRoutes, { UPLOAD_DIR } from './routes/uploads.js';
 import { renderShowcasePage } from './lib/showcasePage.js';
 import { renderInvoicePage } from './lib/invoicePage.js';
+import { renderNotePage } from './lib/notePages.js';
 import { renderGiftPage } from './lib/giftPage.js';
+import { renderPolicyPage } from './lib/policyPage.js';
 import { createCatalogueRouter } from './lib/cataloguePage.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -63,6 +65,7 @@ const staticOpts = {
   },
 };
 app.use('/uploads', express.static(UPLOAD_DIR, staticOpts));
+app.use('/board-assets', express.static(path.join(__dirname, 'public', 'board'), { maxAge: '1h' }));
 app.use('/fonts', express.static(path.join(__dirname, 'public', 'fonts'), {
   maxAge: '30d',
   setHeaders: (res) => {
@@ -77,7 +80,21 @@ app.get('/', (_req, res) => res.json({ service: 'Koncept Print App Backend', hea
 app.get('/showcase/:slug', renderShowcasePage);
 app.get('/board/:slug', renderShowcasePage);
 app.get('/invoice/:id', renderInvoicePage);
+app.get('/note/:kind/:id', renderNotePage);
 app.get('/gift/:id', renderGiftPage);
+app.get('/policies', (req, res) => renderPolicyPage(req, res, 'privacy-policy'));
+app.get('/policies/:slug', (req, res) => renderPolicyPage(req, res));
+app.get('/privacy-policy', (req, res) => renderPolicyPage(req, res, 'privacy-policy'));
+app.get('/privacy', (req, res) => renderPolicyPage(req, res, 'privacy-policy'));
+app.get('/terms', (req, res) => renderPolicyPage(req, res, 'terms-and-conditions'));
+app.get('/terms-and-conditions', (req, res) => renderPolicyPage(req, res, 'terms-and-conditions'));
+app.get('/refund-policy', (req, res) => renderPolicyPage(req, res, 'refund-cancellation-policy'));
+app.get('/refund-cancellation-policy', (req, res) => renderPolicyPage(req, res, 'refund-cancellation-policy'));
+app.get('/shipping-policy', (req, res) => renderPolicyPage(req, res, 'shipping-policy'));
+app.get('/data-safety', (req, res) => renderPolicyPage(req, res, 'data-safety'));
+app.get('/account-deletion', (req, res) => renderPolicyPage(req, res, 'account-deletion'));
+app.get('/grievance-redressal', (req, res) => renderPolicyPage(req, res, 'grievance-redressal'));
+app.get('/support', (req, res) => renderPolicyPage(req, res, 'grievance-redressal'));
 app.use(createCatalogueRouter());
 app.get('/api/health', async (_req, res) => {
   let dbOk = false;

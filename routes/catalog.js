@@ -4,6 +4,7 @@ import { optionalUser } from '../lib/auth.js';
 import { unitPrice, priceView, round2 } from '../lib/pricing.js';
 import { findCoupon, checkCoupon, priceLines } from '../lib/commerce.js';
 import { cacheGet, cacheSet } from '../lib/infra/redisClient.js';
+import { fillSettingsPlaceholders, policyUrlsMap, resolvePolicySlug } from '../lib/policyPage.js';
 
 const r = Router();
 r.use(optionalUser);
@@ -157,6 +158,51 @@ r.get('/pages', (_req, res) => {
 r.get('/pages/:slug', (req, res) => {
   const p = col('pages').find((x) => x.slug === req.params.slug && x.published);
   p ? res.json(p) : res.status(404).json({ error: 'Page not found' });
+});
+
+r.get('/policies', (req, res) => {
+  const s = getSettings();
+  const urls = policyUrlsMap(req);
+  const policies = col('pages')
+    .filter((p) => p.published && p.group === 'legal')
+    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+    .map((p) => ({
+      slug: p.slug,
+      title: p.title,
+      summary: p.summary || '',
+      updatedAt: s.policyUpdated || (p.updatedAt ? String(p.updatedAt).slice(0, 10) : ''),
+      url: `${urls.base}/policies/${p.slug}`,
+    }));
+  res.json({
+    policyUpdated: s.policyUpdated || '2026-12-14',
+    urls,
+    seller: {
+      legalName: s.legalName || s.storeName || 'Koncept Print',
+      storeName: s.storeName || s.workspaceName || 'Koncept Print',
+      email: s.email || '',
+      phone: s.phone || '',
+      address: s.address || '',
+      gstin: s.gstin || '',
+      grievanceName: s.grievanceName || '',
+      grievanceEmail: s.grievanceEmail || s.email || '',
+      grievancePhone: s.grievancePhone || s.phone || '',
+    },
+    policies,
+  });
+});
+
+r.get('/policies/:slug', (req, res) => {
+  const slug = resolvePolicySlug(req.params.slug);
+  const s = getSettings();
+  const p = col('pages').find((x) => x.slug === slug && x.published);
+  if (!p) return res.status(404).json({ error: 'Policy not found' });
+  const urls = policyUrlsMap(req);
+  res.json({
+    ...p,
+    renderedBody: fillSettingsPlaceholders(p.body, s),
+    updatedAt: s.policyUpdated || (p.updatedAt ? String(p.updatedAt).slice(0, 10) : ''),
+    url: `${urls.base}/policies/${p.slug}`,
+  });
 });
 
 r.post('/contact', (req, res) => {

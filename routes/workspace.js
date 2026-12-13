@@ -329,6 +329,7 @@ r.get('/', optionalUser, (req, res) => {
     samples: col('samples').map(sampleOut),
     suppliers: managers ? col('suppliers') : [],
     purchaseOrders: managers ? col('purchaseOrders').map(poOut) : [],
+    jobWork: managers ? col('jobWork').map(jobOut) : [],
     catalogueLinks: col('catalogueLinks'),
     products: col('products').map((p) => workspaceProduct(p, managers)),
     giftBoxes: col('giftBoxes'),
@@ -1009,6 +1010,21 @@ function syncOrderDispatch(orderRef) {
   }
 }
 r.get('/dispatches', (_req, res) => res.json(col('dispatches').map(dispatchOut)));
+// Signed links to printable notes (dispatch note, box labels, sample note, PO, job-work challan).
+r.post('/print-link', async (req, res) => {
+  const kind = ['dispatch', 'labels', 'sample', 'po', 'jobwork'].includes(req.body.kind) ? req.body.kind : '';
+  const coll = { dispatch: 'dispatches', labels: 'dispatches', sample: 'samples', po: 'purchaseOrders', jobwork: 'jobWork' }[kind];
+  const id = str(req.body.id, 60);
+  if (!coll || !findById(coll, id)) return res.status(404).json({ error: 'Not found' });
+  const { noteLinkToken } = await import('../lib/notePages.js');
+  const base = `${req.headers['x-forwarded-proto'] || req.protocol}://${req.headers['x-forwarded-host'] || req.get('host')}`;
+  const q = new URLSearchParams({ t: noteLinkToken(kind, id) });
+  if (kind === 'labels') {
+    q.set('size', ['4x6', 'a4'].includes(req.body.size) ? req.body.size : '4x6');
+    q.set('contents', ['all', 'box', 'none'].includes(req.body.contents) ? req.body.contents : 'all');
+  }
+  res.json({ url: `${base}/note/${kind}/${id}?${q}` });
+});
 r.post('/dispatches', (req, res) => {
   const clientName = str(req.body.clientName, 120);
   if (!clientName) return res.status(400).json({ error: 'Client name is required' });
@@ -1069,7 +1085,12 @@ r.patch('/dispatches/:id', (req, res) => {
   if (req.body.status) {
     patch.status = dispatchStatus(req.body.status);
     if (patch.status === 'shipped' && !cur.shippedAt) patch.shippedAt = new Date().toISOString();
-    if (patch.status === 'delivered') patch.deliveredAt = new Date().toISOString();
+    if (patch.status === 'delivered') {
+      patch.deliveredAt = isoOrEmpty(req.body.deliveredOn) || new Date().toISOString();
+      patch.receivedBy = str(req.body.receivedBy, 120);
+    }
+    if (patch.status === 'cancelled' && dispatchStatus(cur.status) === 'delivered') return res.status(400).json({ error: 'A delivered dispatch can\'t be cancelled.' });
+    if (patch.status === 'cancelled') patch.cancelledAt = new Date().toISOString();
   }
   for (const [k, n] of [['awb', 60], ['courier', 60], ['trackingUrl', 300], ['notes', 400], ['contactName', 120], ['contactPhone', 30], ['address', 400], ['ewayBill', 30], ['reference', 80], ['weight', 30], ['expectedBy', 10]]) if (req.body[k] != null) patch[k] = str(req.body[k], n);
   if (typeof req.body.showToClient === 'boolean') patch.showToClient = req.body.showToClient;
@@ -1131,7 +1152,26 @@ r.patch('/samples/:id', (req, res) => {
     if (patch.status !== 'out') patch.closedAt = new Date().toISOString();
   }
   if (req.body.notes != null) patch.notes = str(req.body.notes, 300);
-  if (req.body.returnDue != null) patch.returnDue = isoOrEmpty(req.body.returnDue);
+  if (req.body.collect && typeof req.body.collect === 'object') {
+    if (cur.status !== 'out') return res.status(400).json({ error: 'This sample is already closed.' });
+    const c = req.body.collect;
+    const qty = Math.max(1, Math.floor(num(cur.qty, 1)));
+    const back = Math.max(0, Math.floor(num(c.back, 0)));
+    const lost = Math.max(0, Math.floor(num(c.lost, 0)));
+    const kept = Math.max(0, Math.floor(num(c.kept, 0)));
+    const damaged = Math.max(0, Math.floor(num(c.damaged, 0)));
+    if (back + lost + kept !== qty) return res.status(400).json({ error: `Back, lost and kept must add up to ${qty}.` });
+    if (damaged > back) return res.status(400).json({ error: 'Damaged pieces are counted inside the ones that came back.' });
+    patch.collection = { back, lost, kept, damaged, collectedBy: str(c.collectedBy, 120) || staffName(req), on: isoOrEmpty(c.on) || new Date().toISOString(), note: str(c.note, 300) };
+    patch.status = back === qty ? 'back' : lost === qty ? 'lost' : kept === qty ? 'kept' : back > 0 ? 'back' : lost >= kept ? 'lost' : 'kept';
+    patch.closedAt = new Date().toISOString();
+  }
+  if (req.body.returnDue != null) {
+    const reason = str(req.body.reason, 200);
+    if (cur.returnDue && !reason) return res.status(400).json({ error: 'Say why the pickup date is moving.' });
+    patch.returnDue = isoOrEmpty(req.body.returnDue);
+    if (cur.returnDue) patch.dateChanges = [{ from: cur.returnDue, to: patch.returnDue, reason, by: staffName(req), at: new Date().toISOString() }, ...(cur.dateChanges || [])].slice(0, 20);
+  }
   const updated = update('samples', cur.id, patch);
   if (patch.status && patch.status !== cur.status) logActivity(`Sample ${patch.status}`, cur.productName, (cur.pieceCodes || []).join(' '), cur.clientName, staffName(req));
   res.json(sampleOut(updated));
@@ -1552,9 +1592,10 @@ function poOut(po) {
   const total = num(po.amount, 0);
   const ordered = items.reduce((a, i) => a + num(i.qty, 0), 0);
   const received = items.reduce((a, i) => a + num(i.receivedQty, 0), 0);
+  const rejected = items.reduce((a, i) => a + num(i.rejectedQty, 0), 0);
   let status = po.status || 'open';
-  if (!['closed', 'cancelled'].includes(status)) status = ordered > 0 && received >= ordered ? 'received' : received > 0 ? 'part_received' : status === 'received' ? 'received' : 'open';
-  return { ...po, items, status, paid, balanceToPay: po.supplierPayments ? round2(Math.max(0, total - paid)) : num(po.balanceToPay, total), orderedQty: ordered, receivedQty: received };
+  if (!['closed', 'cancelled'].includes(status)) status = ordered > 0 && received + rejected >= ordered ? 'received' : received > 0 ? 'part_received' : status === 'received' ? 'received' : 'open';
+  return { ...po, items, status, paid, balanceToPay: po.supplierPayments ? round2(Math.max(0, total - paid)) : num(po.balanceToPay, total), orderedQty: ordered, receivedQty: received, rejectedQty: rejected, pendingQty: Math.max(0, ordered - received - rejected) };
 }
 // Enter a delivery: "300 now, 200 later". Each line can only receive what is still pending.
 r.post('/purchase-orders/:id/receive', requireManager, (req, res) => {
@@ -1568,17 +1609,19 @@ r.post('/purchase-orders/:id/receive', requireManager, (req, res) => {
   for (const l of lines) {
     const i = Math.floor(num(l.index, -1));
     const q = Math.floor(num(l.qty, 0));
-    if (!items[i] || q <= 0) continue;
-    const left = num(items[i].qty, 0) - num(items[i].receivedQty, 0);
-    if (q > left) return res.status(400).json({ error: `${items[i].itemName || 'Line ' + (i + 1)}: only ${left} left to receive.` });
+    const rej = Math.max(0, Math.floor(num(l.rejected, 0)));
+    if (!items[i] || q + rej <= 0 || q < 0) continue;
+    const left = num(items[i].qty, 0) - num(items[i].receivedQty, 0) - num(items[i].rejectedQty, 0);
+    if (q + rej > left) return res.status(400).json({ error: `${items[i].itemName || 'Line ' + (i + 1)}: only ${left} left to receive.` });
     items[i].receivedQty = num(items[i].receivedQty, 0) + q;
-    got.push({ index: i, qty: q, itemName: items[i].itemName, productId: items[i].productId });
+    if (rej) items[i].rejectedQty = num(items[i].rejectedQty, 0) + rej;
+    got.push({ index: i, qty: q, rejected: rej, itemName: items[i].itemName, productId: items[i].productId });
   }
   if (!got.length) return res.status(400).json({ error: 'Enter how many pieces came in.' });
   const at = isoOrEmpty(req.body.date) || new Date().toISOString();
   const mode = normTaxType(req.body.taxType || po.taxType || 'gst');
-  for (const g of got) creditStock({ productId: g.productId, itemName: g.itemName, qty: g.qty, taxType: mode, ref: po.number, customer: po.supplierName, by: staffName(req) });
-  const updated = update('purchaseOrders', po.id, { taxType: mode, items, deliveries: [{ id: code('GRN'), at, taxType: mode, lines: got, note: str(req.body.note, 300), by: staffName(req) }, ...(po.deliveries || [])].slice(0, 100) });
+  for (const g of got.filter((x) => x.qty > 0)) creditStock({ productId: g.productId, itemName: g.itemName, qty: g.qty, taxType: mode, ref: po.number, customer: po.supplierName, by: staffName(req) });
+  const updated = update('purchaseOrders', po.id, { taxType: mode, items, deliveries: [{ id: code('GRN'), at, taxType: mode, lines: got, billNumber: str(req.body.billNumber, 60), note: str(req.body.note, 300), by: staffName(req) }, ...(po.deliveries || [])].slice(0, 100) });
   const out = poOut(updated);
   update('purchaseOrders', po.id, { status: out.status });
   logActivity('Goods received', got.map((g) => `${g.qty} × ${g.itemName}`).join(', '), po.number, po.supplierName, staffName(req));
@@ -1608,6 +1651,13 @@ r.patch('/purchase-orders/:id', requireManager, async (req, res, next) => {
     if (!po) return res.status(404).json({ error: 'Purchase order not found' });
     const allowed = ['open', 'part_received', 'received', 'closed', 'cancelled'];
     const nextStatus = allowed.includes(req.body.status) ? req.body.status : po.status;
+    // Close short / cancel keep a reason; Reopen brings a closed PO back.
+    if (['closed', 'cancelled'].includes(req.body.status) || (req.body.status === 'open' && ['closed', 'cancelled'].includes(po.status))) {
+      if (req.body.status === 'cancelled' && poOut(po).receivedQty > 0) return res.status(400).json({ error: 'Goods have come in on this PO — close it short instead.' });
+      const u = update('purchaseOrders', po.id, { status: req.body.status, closeReason: req.body.status === 'open' ? '' : str(req.body.reason, 200), closedAt: req.body.status === 'open' ? '' : new Date().toISOString() });
+      logActivity(req.body.status === 'open' ? 'PO reopened' : req.body.status === 'closed' ? 'PO closed short' : 'PO cancelled', str(req.body.reason, 200), po.number, po.supplierName, staffName(req));
+      return res.json(poOut(u));
+    }
     const shouldCreditStock = await atomicPoTransition(
       req.params.id,
       nextStatus,
@@ -1955,6 +2005,140 @@ r.get('/reports/filtered', (req, res) => {
       ledger: csv([['Date', 'Item', 'Type', 'Qty', 'Balance', 'Reference', 'Customer', 'By'], ...moves.map((m) => [m.at || m.createdAt, m.item, m.type, m.delta ?? m.qty, m.balance, m.ref, m.customer, m.by])]),
       activity: csv([['Date', 'Action', 'Item', 'Reference', 'Customer', 'By'], ...acts.map((a) => [a.at || a.createdAt, a.action, a.item, a.ref, a.customer, a.by])]),
     } : undefined,
+  });
+});
+
+
+// ---- Job work (Showkase: send goods to a job worker on a challan, get them back OK / rejected) ----
+function jobOut(j) {
+  const lines = (j.lines || []).map((l) => ({ ...l, back: num(l.back, 0), rejected: num(l.rejected, 0), out: Math.max(0, num(l.qty, 0) - num(l.back, 0) - num(l.rejected, 0)) }));
+  const sent = lines.reduce((a, l) => a + num(l.qty, 0), 0);
+  const back = lines.reduce((a, l) => a + l.back, 0);
+  const rejected = lines.reduce((a, l) => a + l.rejected, 0);
+  const out = Math.max(0, sent - back - rejected);
+  let status = j.status || 'open';
+  if (!['closed', 'cancelled'].includes(status)) status = sent > 0 && out === 0 ? 'back' : 'open';
+  const due = j.expectedBack ? new Date(j.expectedBack) : null;
+  const lateDays = status === 'open' && due && due.getTime() < Date.now() - dayMs ? Math.floor((Date.now() - due.getTime()) / dayMs) : 0;
+  const value = lines.reduce((a, l) => a + num(l.qty, 0) * num(l.value, 0), 0);
+  return { ...j, lines, status, qtySent: sent, qtyBack: back, qtyRejected: rejected, qtyOut: out, lateDays, value: round2(value) };
+}
+function jobLines(raw, old = []) {
+  const lines = (Array.isArray(raw) ? raw : []).slice(0, 40).map((l, i) => ({
+    productId: str(l.productId, 60), name: str(l.name, 160), spec: str(l.spec, 160), step: str(l.step, 40),
+    qty: Math.max(0, Math.floor(num(l.qty, 0))), unit: str(l.unit || 'pcs', 20), value: Math.max(0, num(l.value, 0)), hsn: str(l.hsn, 12),
+    back: num(old[i]?.back, 0), rejected: num(old[i]?.rejected, 0),
+  }));
+  for (const [i, l] of lines.entries()) {
+    if (!l.name) return { error: `Line ${i + 1} needs a name` };
+    if (!(l.qty > 0)) return { error: `Enter how many for ${l.name}` };
+    if (l.qty < l.back + l.rejected) return { error: `${l.name}: ${l.back + l.rejected} are back already` };
+  }
+  if (!lines.length) return { error: 'Add at least one item' };
+  return { lines };
+}
+r.get('/job-work', requireManager, (_req, res) => res.json(col('jobWork').map(jobOut).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))));
+r.post('/job-work', requireManager, (req, res) => {
+  const b = req.body || {};
+  const sup = b.supplierId ? findById('suppliers', str(b.supplierId, 60)) : null;
+  const supplierName = str(b.supplierName || sup?.name, 140);
+  if (!supplierName) return res.status(400).json({ error: 'Choose the job worker' });
+  const l = jobLines(b.lines);
+  if (l.error) return res.status(400).json({ error: l.error });
+  const sc = String(b.orderRef || '').startsWith('sc-') ? findById('showcases', String(b.orderRef).slice(3)) : null;
+  const row = insert('jobWork', {
+    challanNumber: code('JW'), supplierId: sup?.id || '', supplierName, supplierPhone: str(b.supplierPhone || sup?.phone, 30), supplierContact: str(b.supplierContact || sup?.contactPerson, 120),
+    orderRef: sc ? `sc-${sc.id}` : '', orderNumber: sc ? sc.number || '' : '', clientName: sc ? sc.company || sc.clientName : '',
+    sentOn: isoOrEmpty(b.sentOn) || new Date().toISOString(), expectedBack: isoOrEmpty(b.expectedBack), vehicleNumber: str(b.vehicleNumber, 30).toUpperCase(),
+    purpose: str(b.purpose, 200), notes: str(b.notes, 600), lines: l.lines, returns: [], status: 'open', by: staffName(req),
+  });
+  logActivity('Job work sent', row.lines.map((x) => `${x.qty} × ${x.name}`).join(', '), row.challanNumber, supplierName, staffName(req));
+  res.json(jobOut(row));
+});
+r.patch('/job-work/:id', requireManager, (req, res) => {
+  const j = findById('jobWork', req.params.id);
+  if (!j) return res.status(404).json({ error: 'Challan not found' });
+  const b = req.body || {};
+  const patch = {};
+  if (['closed', 'cancelled', 'open'].includes(b.status)) {
+    if (b.status === 'cancelled' && jobOut(j).qtyBack + jobOut(j).qtyRejected > 0) return res.status(400).json({ error: 'Goods have come back on this challan — close it instead.' });
+    patch.status = b.status; patch.closeReason = b.status === 'open' ? '' : str(b.reason, 200);
+  }
+  for (const [k, n] of [['purpose', 200], ['notes', 600], ['supplierPhone', 30], ['supplierContact', 120]]) if (b[k] != null) patch[k] = str(b[k], n);
+  if (b.expectedBack != null) patch.expectedBack = isoOrEmpty(b.expectedBack);
+  if (b.vehicleNumber != null) patch.vehicleNumber = str(b.vehicleNumber, 30).toUpperCase();
+  if (Array.isArray(b.lines)) {
+    const l = jobLines(b.lines, j.lines || []);
+    if (l.error) return res.status(400).json({ error: l.error });
+    patch.lines = l.lines;
+  }
+  res.json(jobOut(update('jobWork', j.id, patch)));
+});
+// Goods came back: per line how many OK and how many rejected; can't exceed what is still out.
+r.post('/job-work/:id/return', requireManager, (req, res) => {
+  const j = findById('jobWork', req.params.id);
+  if (!j) return res.status(404).json({ error: 'Challan not found' });
+  const cur = jobOut(j);
+  if (['closed', 'cancelled'].includes(cur.status)) return res.status(400).json({ error: 'This challan is closed.' });
+  const lines = cur.lines.map((l) => ({ ...l }));
+  const got = [];
+  for (const x of Array.isArray(req.body.lines) ? req.body.lines : []) {
+    const i = Math.floor(num(x.index, -1));
+    const good = Math.max(0, Math.floor(num(x.good, 0)));
+    const rej = Math.max(0, Math.floor(num(x.rejected, 0)));
+    if (!lines[i] || good + rej === 0) continue;
+    if (good + rej > lines[i].out) return res.status(400).json({ error: `${lines[i].name}: only ${lines[i].out} still out` });
+    lines[i].back += good; lines[i].rejected += rej; lines[i].out -= good + rej;
+    got.push({ index: i, name: lines[i].name, good, rejected: rej });
+  }
+  if (!got.length) return res.status(400).json({ error: 'Enter how many came back.' });
+  const ret = { id: code('RT'), on: isoOrEmpty(req.body.on) || new Date().toISOString(), theirChallan: str(req.body.theirChallan, 60), note: str(req.body.note, 300), lines: got, by: staffName(req) };
+  const u = update('jobWork', j.id, { lines: lines.map(({ out, ...l }) => l), returns: [ret, ...(j.returns || [])].slice(0, 100) });
+  logActivity('Job work back', got.map((g) => `${g.good} OK${g.rejected ? `, ${g.rejected} rejected` : ''} × ${g.name}`).join('; '), j.challanNumber, j.supplierName, staffName(req));
+  res.json(jobOut(u));
+});
+// Remove a wrongly entered return: its pieces go back to "still out".
+r.delete('/job-work/:id/return/:rid', requireManager, (req, res) => {
+  const j = findById('jobWork', req.params.id);
+  const ret = (j?.returns || []).find((x) => x.id === req.params.rid);
+  if (!j || !ret) return res.status(404).json({ error: 'Not found' });
+  const lines = (j.lines || []).map((l) => ({ ...l }));
+  for (const g of ret.lines) if (lines[g.index]) { lines[g.index].back = Math.max(0, num(lines[g.index].back) - g.good); lines[g.index].rejected = Math.max(0, num(lines[g.index].rejected) - g.rejected); }
+  res.json(jobOut(update('jobWork', j.id, { lines, returns: j.returns.filter((x) => x.id !== ret.id), ...(j.status === 'back' ? { status: 'open' } : {}) })));
+});
+
+// ---- Stock overview (Showkase admin/stock): in stock, still to send on confirmed orders, available, value ----
+r.get('/stock', (req, res) => {
+  const s = getSettings();
+  const deductOnConfirm = s.stockDeductOn === 'confirmed';
+  const booked = {};
+  for (const sc of col('showcases').filter((x) => x.quoteStatus === 'approved' && !x.cancelled)) {
+    const sent = {};
+    for (const d of col('dispatches').filter((x) => x.orderRef === `sc-${sc.id}` && dispatchStatus(x.status) !== 'cancelled')) for (const it of d.items || []) sent[it.productId] = num(sent[it.productId]) + num(it.qty);
+    for (const l of sc.shortlist || []) {
+      const left = Math.max(0, Math.floor(num(l.qty, 0)) - num(sent[l.productId]));
+      sent[l.productId] = Math.max(0, num(sent[l.productId]) - Math.floor(num(l.qty, 0)));
+      if (left > 0) booked[l.productId] = num(booked[l.productId]) + left;
+    }
+  }
+  const lastMove = {};
+  for (const m of col('stockMoves')) if (m.productId && String(m.at || '') > String(lastMove[m.productId] || '')) lastMove[m.productId] = m.at;
+  const cats = Object.fromEntries(col('categories').map((c) => [c.id, c.name]));
+  const rows = col('products').filter((p) => p.active !== false).map((p) => {
+    const stock = Math.floor(num(p.stock, 0));
+    const onOrders = num(booked[p.id], 0);
+    const available = deductOnConfirm ? stock : stock - onOrders;
+    const alertAt = Math.floor(num(p.lowStock, 0));
+    const price = num(p.tiers?.[0]?.price ?? p.price, 0);
+    const level = available <= 0 ? 'out' : alertAt > 0 && available <= alertAt ? 'low' : 'ok';
+    return { id: p.id, name: p.name, sku: p.sku || '', category: cats[p.categoryId] || p.category || 'Uncategorised', stock, onOrders, available, alertAt, price, value: round2(Math.max(0, stock) * price), level, lastAt: lastMove[p.id] || '' };
+  });
+  const sum = (f) => rows.reduce((a, x) => a + f(x), 0);
+  res.json({
+    deductOnConfirm,
+    totals: { products: rows.filter((x) => x.stock > 0).length, of: rows.length, units: sum((x) => Math.max(0, x.stock)), value: round2(sum((x) => x.value)), low: rows.filter((x) => x.level === 'low').length, out: rows.filter((x) => x.level === 'out').length, toSend: sum((x) => x.onOrders), bookedProducts: rows.filter((x) => x.onOrders > 0).length },
+    rows,
+    moves: [...col('stockMoves')].sort((a, b) => String(b.at || '').localeCompare(String(a.at || ''))).slice(0, 200),
   });
 });
 

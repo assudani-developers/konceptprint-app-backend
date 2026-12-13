@@ -111,8 +111,14 @@ export function hydrateShowcase(sc, user) {
     // Shipments the client can see on their link ("where is my order?").
     deliveries: col('dispatches').filter((d) => d.orderRef === `sc-${sc.id}` && d.showToClient !== false && d.status !== 'cancelled').map((d) => ({
       id: d.id, number: d.challanNumber, status: d.status, courier: d.courier, awb: d.awb, trackingUrl: d.trackingUrl,
-      qty: d.qtyDispatched, shippedAt: d.shippedAt || d.createdAt, deliveredAt: d.deliveredAt || null, expectedBy: d.expectedBy || '',
+      qty: d.qtyDispatched, shippedAt: d.shippedAt || (d.status !== 'packed' ? d.createdAt : null), deliveredAt: d.deliveredAt || null, expectedBy: d.expectedBy || '',
+      packedAt: d.createdAt, boxes: d.boxes || 1, items: (d.items || []).map((i) => ({ name: i.name || findById('products', i.productId)?.name || '', qty: i.qty })),
     })),
+    // The client's own details for the quotation ("Prepared for").
+    client: (() => {
+      const c = sc.customerId ? col('customers').find((x) => x.id === sc.customerId) : null;
+      return { address: c?.address || sc.address || '', state: c?.state || '', gstin: sc.clientGstin || c?.gstin || '' };
+    })(),
     quoteExpired: quoteExpired(sc.quoteValidUntil),
   };
 }
@@ -205,6 +211,41 @@ r.post('/', requireStaff, (req, res) => {
   res.json(hydrateShowcase(sc, req.user));
 });
 
+// Duplicate an order: same products for this or another customer; keep its prices or use today's.
+r.post('/:slug/duplicate', requireStaff, (req, res) => {
+  const src = col('showcases').find((x) => x.slug === req.params.slug || x.id === req.params.slug);
+  if (!src) return res.status(404).json({ error: 'Showcase not found' });
+  const b = req.body || {};
+  const cust = b.customerId ? findById('customers', s(b.customerId, 60)) : null;
+  if (b.customerId && !cust) return res.status(400).json({ error: 'Customer not found' });
+  const company = cust ? (cust.company || cust.name) : src.company;
+  const clientName = cust ? (cust.name || cust.company) : src.clientName;
+  const title = s(b.title, 160) || `${src.title} (copy)`;
+  const base = slugify(`${company}-${title}`.slice(0, 48)) || 'showcase';
+  const slug = col('showcases').some((x) => x.slug === base) ? `${base}-${Date.now().toString(36).slice(-4)}` : base;
+  const live = new Set(col('products').filter((p) => p.active !== false).map((p) => p.id));
+  const productIds = (src.productIds || []).filter((id) => live.has(id));
+  const skipped = (src.productIds || []).filter((id) => !live.has(id)).map((id) => findById('products', id)?.name || id);
+  const keepPrices = b.prices !== 'today';
+  const sameCustomer = !cust || cust.id === src.customerId;
+  const copyArt = b.copyArtwork === true || (b.copyArtwork == null && sameCustomer);
+  const shortlist = (src.shortlist || []).filter((l) => live.has(l.productId)).map((l) => ({
+    productId: l.productId, qty: l.qty, selections: l.selections || {}, brandingNote: l.brandingNote || '',
+    mockupUrl: copyArt && l.mockupStatus === 'approved' ? l.mockupUrl || '' : '', mockupStatus: copyArt && l.mockupStatus === 'approved' ? 'approved' : 'pending',
+    mockupFeedback: '', mockupPlacement: copyArt ? l.mockupPlacement || null : null,
+  }));
+  const sc = insert('showcases', {
+    number: code('SK'), slug, title, clientName, company,
+    phone: cust ? cust.mobile || cust.phone || '' : src.phone || '', email: cust ? cust.email || '' : src.email || '',
+    customerId: cust ? cust.id : src.customerId || '', clientGstin: cust ? cust.gstin || '' : src.clientGstin || '',
+    budgetLabel: src.budgetLabel || '', notes: src.notes || '', discountPct: keepPrices ? src.discountPct || 0 : 0,
+    validityDays: src.validityDays || 14, source: 'team', createdBy: req.staff?.id || '',
+    productIds, customPrices: keepPrices ? { ...(src.customPrices || {}) } : {}, shortlist,
+    quoteStatus: 'draft', quoteVersion: 1, poNumber: '', approvedBy: '', views: 0, duplicatedFrom: src.id, userId: req.user?.id || null,
+  });
+  res.json({ ...hydrateShowcase(sc, req.user), skipped, products: productIds.length });
+});
+
 r.patch('/:slug', async (req, res) => {
   const sc = col('showcases').find((x) => x.slug === req.params.slug || x.id === req.params.slug);
   if (!sc) return res.status(404).json({ error: 'Showcase not found' });
@@ -212,7 +253,8 @@ r.patch('/:slug', async (req, res) => {
   const t = readTokenFromReq(req);
   const staff = t && !(await isTokenRevoked(t.jti)) ? staffForToken(t) : null;
   const raw = req.body || {};
-  const b = staff ? raw : Object.fromEntries(Object.entries(raw).filter(([k]) => ['shortlist', 'quoteStatus', 'approvedBy', 'poNumber', 'submitShortlist', 'clientMessage', 'approvalNote', 'approvalFiles'].includes(k)));
+  const b = staff ? raw : Object.fromEntries(Object.entries(raw).filter(([k]) => ['shortlist', 'quoteStatus', 'approvedBy', 'poNumber', 'submitShortlist', 'clientMessage', 'approvalNote', 'approvalFiles', 'notForUs', 'seenIds', 'mockupDecision', 'clientRequest', 'addSeconds'].includes(k)));
+  if (!staff && sc.linkClosed) return res.status(410).json({ error: 'This showcase has been closed.' });
   // While a quote is open the client's shortlist is locked.
   if (!staff && Array.isArray(b.shortlist) && ['sent', 'approved'].includes(sc.quoteStatus)) delete b.shortlist;
   if (!staff && b.quoteStatus && !['approved', 'changes_requested'].includes(b.quoteStatus)) delete b.quoteStatus;
@@ -221,6 +263,55 @@ r.patch('/:slug', async (req, res) => {
     if (k in b) patch[k] = s(b[k], k === 'quoteTerms' ? 2000 : 1000);
   }
   if ('clientGstin' in b) patch.clientGstin = s(b.clientGstin, 20).toUpperCase();
+  // Client reactions on their link: "Not for us" and which products they have looked at (for "X of Y reviewed").
+  const inBoard = new Set((sc.productIds || []).map(String));
+  if (Array.isArray(b.notForUs)) {
+    patch.notForUs = [...new Set(b.notForUs.map((x) => s(x, 60)).filter((x) => inBoard.has(x)))].slice(0, 500);
+    if (!staff && patch.notForUs.length && !['sent', 'approved'].includes(sc.quoteStatus)) {
+      const drop = new Set(patch.notForUs);
+      if (!Array.isArray(b.shortlist) && (sc.shortlist || []).some((i) => drop.has(i.productId))) b.shortlist = (sc.shortlist || []).filter((i) => !drop.has(i.productId));
+    }
+  }
+  if (Array.isArray(b.seenIds)) patch.seenIds = [...new Set([...(sc.seenIds || []), ...b.seenIds.map((x) => s(x, 60))].filter((x) => inBoard.has(x)))].slice(0, 500);
+  // Time the client spent on the link, sent in small steps (at most a minute each).
+  if (b.addSeconds != null) patch.secondsSpent = (Number(sc.secondsSpent) || 0) + Math.max(0, Math.min(60, Math.round(Number(b.addSeconds) || 0)));
+  // Approve a mockup or ask for changes — works even after the order is confirmed.
+  if (b.mockupDecision && typeof b.mockupDecision === 'object' && ['approved', 'changes'].includes(b.mockupDecision.status)) {
+    const pid = s(b.mockupDecision.productId, 60);
+    const now = new Date().toISOString();
+    if ((sc.shortlist || []).some((i) => i.productId === pid && i.mockupUrl)) {
+      patch.shortlist = (sc.shortlist || []).map((i) => (i.productId === pid ? {
+        ...i, mockupStatus: b.mockupDecision.status, mockupFeedback: s(b.mockupDecision.note, 300), mockupDecidedAt: now,
+      } : i));
+      patch.mockupUpdatedAt = now;
+      delete b.shortlist;
+    }
+  }
+  if (staff && b.phoneApproval && typeof b.phoneApproval === 'object') {
+    const pid = s(b.phoneApproval.productId, 60);
+    const who = s(b.phoneApproval.name, 120);
+    if (!who) return res.status(400).json({ error: 'Who approved it? Enter their name.' });
+    const now = new Date().toISOString();
+    if ((sc.shortlist || []).some((i) => i.productId === pid)) {
+      patch.shortlist = (sc.shortlist || []).map((i) => (i.productId === pid ? {
+        ...i, mockupStatus: 'approved', mockupDecidedAt: now, mockupApprovedVia: 'phone', mockupApprovedBy: who, mockupFeedback: s(b.phoneApproval.note, 300),
+      } : i));
+      patch.mockupUpdatedAt = now;
+      delete b.shortlist;
+    }
+  }
+  // "Send your PO or logo" after approval: a note and/or files for the team.
+  if (b.clientRequest && typeof b.clientRequest === 'object') {
+    const files = (Array.isArray(b.clientRequest.files) ? b.clientRequest.files : [])
+      .filter((f) => f && typeof f.url === 'string' && /^\/uploads\/[\w.-]+$/.test(f.url)).slice(0, 5)
+      .map((f) => ({ url: f.url, name: s(f.name || f.url.split('/').pop(), 120) }));
+    const message = s(b.clientRequest.message, 1000);
+    if (files.length || message) {
+      const at = new Date().toISOString();
+      patch.clientRequests = [{ at, message, files, by: s(b.clientRequest.name, 120) || sc.approvedBy || sc.clientName || 'Client' }, ...(sc.clientRequests || [])].slice(0, 50);
+      if (files.length) patch.approvalFiles = [...(sc.approvalFiles || []), ...files.map((f) => ({ ...f, at }))].slice(-20);
+    }
+  }
   // Files the client attaches when approving (their PO, final artwork…): only our own uploads.
   if (Array.isArray(b.approvalFiles)) {
     patch.approvalFiles = b.approvalFiles
@@ -233,7 +324,7 @@ r.patch('/:slug', async (req, res) => {
   if (['auto', 'single', 'cgst_sgst', 'igst'].includes(b.taxMode)) patch.taxMode = b.taxMode === 'auto' ? '' : b.taxMode;
   if (staff && typeof b.cancelled === 'boolean') patch.cancelled = b.cancelled;
   if (staff && typeof b.mockupsOff === 'boolean') patch.mockupsOff = b.mockupsOff;
-  if (staff && typeof b.linkClosed === 'boolean') patch.linkClosed = b.linkClosed;
+  if (staff && typeof b.linkClosed === 'boolean') { patch.linkClosed = b.linkClosed; patch.linkClosedAt = b.linkClosed ? new Date().toISOString() : ''; }
   if (b.submitShortlist === true) patch.shortlistSubmittedAt = new Date().toISOString();
   if ('discountPct' in b) patch.discountPct = Math.max(0, Math.min(50, Number(b.discountPct) || 0));
   if (Array.isArray(b.productIds)) patch.productIds = b.productIds.map((x) => s(x, 60)).filter(Boolean);
@@ -264,6 +355,7 @@ r.patch('/:slug', async (req, res) => {
       mockupFeedback: s(i.mockupFeedback, 300),
       mockupPlacement: i.mockupPlacement && typeof i.mockupPlacement === 'object' ? i.mockupPlacement : null,
       mockupNotNeeded: i.mockupNotNeeded === true,
+      ...(i.mockupApprovedVia ? { mockupApprovedVia: s(i.mockupApprovedVia, 20), mockupApprovedBy: s(i.mockupApprovedBy, 120) } : {}),
       clientUnit: i.clientUnit != null && Number.isFinite(Number(i.clientUnit)) ? Number(i.clientUnit) : undefined,
     })).filter((i) => i.productId);
     const changed = patch.shortlist.some((i) => i.mockupStatus === 'changes' || i.mockupStatus === 'approved');
