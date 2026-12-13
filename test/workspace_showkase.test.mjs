@@ -159,4 +159,181 @@ test('Showkase-style workspace features', { skip: SKIP_REASON }, async (t) => {
     assert.notEqual(client.title, 'free');
     assert.equal(client.quoteStatus, 'approved');
   });
+
+  await t.test('leads: mobile or email required, duplicates, call log, lost reason, follow-up kind', async () => {
+    assert.equal((await call('POST', '/api/workspace/leads', { name: 'No contact' }, owner)).status, 400);
+    const lead = (await call('POST', '/api/workspace/leads', { name: 'Kiran', phone: '+91 99887 76655', expectedDate: '2026-12-31', followUpKind: 'meeting', nextFollowUp: new Date().toISOString() }, owner)).body;
+    assert.equal(lead.expectedDate, '2026-12-31');
+    assert.equal(lead.followUpKind, 'meeting');
+    const dup = (await call('GET', '/api/workspace/leads/check-mobile?mobile=9988776655', null, owner)).body;
+    assert.equal(dup.lead.id, lead.id);
+    assert.equal((await call('GET', `/api/workspace/leads/check-mobile?mobile=9988776655&exclude=${lead.id}`, null, owner)).body.lead, null);
+    assert.equal((await call('POST', `/api/workspace/leads/${lead.id}/activity`, { kind: 'note' }, owner)).status, 400);
+    const called = (await call('POST', `/api/workspace/leads/${lead.id}/activity`, { kind: 'call', outcome: 'no_answer' }, owner)).body;
+    assert.equal(called.attempts, 1);
+    assert.equal(called.activities[0].outcome, 'no_answer');
+    assert.equal(called.stage, 'new');
+    const lost = (await call('PATCH', `/api/workspace/leads/${lead.id}`, { stage: 'lost', lostReason: 'price', lostNote: 'Went with local vendor' }, owner)).body;
+    assert.equal(lost.lostReason, 'price');
+    assert.match(lost.notes, /Lost: Went with local vendor/);
+    assert.equal(lost.nextFollowUp, '');
+    assert.equal(lost.activities[0].kind, 'stage');
+    const meta = (await call('GET', '/api/workspace/leads/meta', null, owner)).body;
+    assert.equal(meta.lostReasons.length, 7);
+    const fu = (await call('GET', '/api/workspace/follow-ups?scope=everyone', null, owner)).body;
+    assert.deepEqual(fu.buckets.map((b) => b.key), ['overdue', 'today', 'tomorrow', 'week', 'later']);
+  });
+
+  await t.test('customers & showcases: stages, next step, GST split quote, lead turns won', async () => {
+    const products = (await call('GET', '/api/workspace/products', null, owner)).body;
+    const p = products.find((x) => Number(x.price || x.tiers?.[0]?.price) > 0) || products[0];
+    const cust = (await call('POST', '/api/workspace/customers', { name: 'Rohit', company: 'Zeta Corp', mobile: '9123456780', gstin: '29AAPFU0939F1ZV' }, owner)).body;
+    assert.equal(cust.gstState, 'Karnataka');
+    assert.equal((await call('POST', '/api/workspace/customers', { name: 'Bad', gstin: '123' }, owner)).status, 400);
+    await call('POST', '/api/workspace/leads', { name: 'Rohit', phone: '91234 56780', stage: 'negotiation' }, owner);
+    const sc = (await call('POST', '/api/showcases', { clientName: 'Rohit', company: 'Zeta Corp', phone: '9123456780', customerId: cust.id, clientGstin: '29AAPFU0939F1ZV', productIds: [p.id] }, owner)).body;
+    const list = async (q = '') => (await call('GET', `/api/workspace/customers${q}`, null, owner)).body;
+    let c = (await list('?q=zeta')).customers.find((x) => x.id === cust.id);
+    assert.equal(c.latest.stage, 'not_opened');
+    assert.equal(c.latest.next, "Client hasn't opened the link yet");
+    await call('GET', `/api/showcases/${sc.slug}?track=1`);
+    c = (await list('?q=zeta')).customers.find((x) => x.id === cust.id);
+    assert.equal(c.latest.stage, 'opened');
+    await call('PATCH', `/api/showcases/${sc.slug}`, { shortlist: [{ productId: p.id, qty: 100 }], submitShortlist: true });
+    c = (await list('?stage=attention')).customers.find((x) => x.id === cust.id);
+    assert.ok(c, 'shortlist sent needs the team');
+    assert.equal(c.latest.cta.label, 'Make quote');
+    const quoted = (await call('PATCH', `/api/showcases/${sc.slug}`, { quoteStatus: 'sent', charges: 500, chargesLabel: 'Delivery' }, owner)).body;
+    assert.ok(quoted.quoteValidUntil);
+    // Our GSTIN state differs from the client's -> IGST (or CGST+SGST when ours is not set).
+    assert.ok(quoted.quoteSummary.taxes.length >= 1);
+    assert.equal(quoted.quoteSummary.charges, 500);
+    assert.equal(quoted.quoteSummary.taxable, quoted.quoteSummary.subtotal - quoted.quoteSummary.discount + 500);
+    c = (await list('?stage=quoted')).customers.find((x) => x.id === cust.id);
+    assert.equal(c.latest.next, 'Waiting for the client to approve the quote');
+    // Client can't change the shortlist while the quote is open.
+    const locked = (await call('PATCH', `/api/showcases/${sc.slug}`, { shortlist: [] })).body;
+    assert.equal(locked.shortlist.length, 1);
+    const appr = await call('PATCH', `/api/showcases/${sc.slug}`, { quoteStatus: 'approved', approvedBy: 'Rohit' });
+    assert.equal(appr.status, 200, JSON.stringify(appr.body).slice(0, 300));
+    c = (await list()).customers.find((x) => x.id === cust.id);
+    assert.equal(c.latest.status, 'confirmed');
+    assert.equal(c.latest.next, 'Approved — make mockups for 1 product');
+    const leads = (await call('GET', '/api/workspace/leads', null, owner)).body;
+    assert.equal(leads.find((l) => l.name === 'Rohit').stage, 'won');
+    const checks = (await call('GET', `/api/workspace/customers/order/${sc.id}/checks`, null, owner)).body;
+    assert.equal(checks.pipeline.stage, 'approved');
+    const detail = (await call('GET', `/api/workspace/customers/${cust.id}`, null, owner)).body;
+    assert.equal(detail.orders.length, 1);
+  });
+
+  // Same steps and numbers as a real run on Showkase (13 Dec 2026): ₹500 bottle at 12% GST,
+  // client price ₹450 x 60, ₹1,000 off, ₹555 delivery, IGST quote = ₹29,775.
+  await t.test('order end to end: quote, payment set-off, tax invoice, production, dispatch, sourcing', async () => {
+    await call('PUT', '/api/workspace/settings', { gstin: '27AAACT1234A1Z5', cgstSgst: true, roundOff: true, gstRate: 18 }, owner);
+    const cats = (await call('GET', '/api/workspace/categories', null, owner)).body;
+    const sup = (await call('POST', '/api/workspace/suppliers', { name: 'Metalworks Test', phone: '9000000001' }, owner)).body;
+    const made = await call('POST', '/api/workspace/products', {
+      name: `Steel Bottle ${runId}`, categoryId: cats[0].id, tiers: [{ min: 10, price: 500 }, { min: 50, price: 465 }],
+      stock: 200, gstRate: 12, hsn: '7323', model: 'TST-B750', supplierId: sup.id, supplierPrice: 320,
+    }, owner);
+    assert.ok(made.status < 300, JSON.stringify(made.body).slice(0, 200));
+    const p = made.body;
+    const cust = (await call('POST', '/api/workspace/customers', { name: 'Rohit Kumar', company: 'Zeta Test', mobile: '9000000002', gstin: '27AAPFU0939F1ZV', address: 'Andheri East, Mumbai' }, owner)).body;
+    const sc = (await call('POST', '/api/showcases', { clientName: 'Rohit Kumar', company: 'Zeta Test', phone: '9000000002', customerId: cust.id, clientGstin: '27AAPFU0939F1ZV', productIds: [p.id], customPrices: { [p.id]: 450 } }, owner)).body;
+    // The team opening the link doesn't count as the client opening it.
+    await call('GET', `/api/showcases/${sc.slug}?track=1`, null, owner);
+    assert.equal((await call('GET', `/api/workspace/customers/order/${sc.id}/checks`, null, owner)).body.pipeline.stage, 'not_opened');
+    await call('PATCH', `/api/showcases/${sc.slug}`, { shortlist: [{ productId: p.id, qty: 60, brandingNote: 'Logo on front' }], submitShortlist: true });
+    let q = (await call('PATCH', `/api/showcases/${sc.slug}`, { customPrices: { [p.id]: 450 }, discountAmount: 1000, charges: 555, taxMode: 'igst', quoteStatus: 'sent' }, owner)).body;
+    // A special price beats the quantity slab (60 pcs stays at ₹450, not ₹465).
+    assert.equal(q.shortlist[0].unit, 450);
+    assert.deepEqual(q.quoteSummary.taxes.map((x) => [x.label, x.amount]), [['IGST @ 12%', 3120], ['IGST @ 18%', 99.9]]);
+    assert.equal(q.quoteSummary.roundOff, 0.1);
+    assert.equal(q.quoteSummary.total, 29775);
+    q = (await call('PATCH', `/api/showcases/${sc.slug}`, { quoteStatus: 'approved', approvedBy: 'Rohit Kumar', poNumber: 'PO-77', approvalNote: 'Deliver to reception' })).body;
+    assert.equal(q.approvalNote, 'Deliver to reception');
+
+    const base = `/api/workspace/customers/order/${sc.id}`;
+    let b = (await call('GET', `${base}/billing`, null, owner)).body;
+    assert.equal(b.quote, 29775);
+    assert.equal(b.balance, 29775);
+    assert.equal(b.placeOfSupply, '27');
+    b = (await call('POST', `${base}/payments`, { amount: 15000, mode: 'UPI', ref: 'UTR001', note: 'advance' }, owner)).body;
+    assert.equal(b.received, 15000);
+    assert.equal(b.balance, 14775);
+    assert.equal(b.advance, 15000);
+    // Tax invoice: place of supply = our state -> CGST + SGST, advance set off against it.
+    const inv = (await call('POST', `${base}/invoices`, { kind: 'tax' }, owner)).body;
+    assert.deepEqual(inv.invoice.taxes.map((x) => x.amount), [1560, 1560, 49.95, 49.95]);
+    assert.equal(inv.invoice.amount, 29775);
+    assert.equal(inv.invoice.clientPo, 'PO-77');
+    assert.equal(inv.invoice.items[0].hsn, '7323');
+    assert.equal(inv.invoice.received, 15000);
+    assert.equal(inv.invoice.payStatus, 'part');
+    assert.equal(inv.billing.balance, 14775);
+    assert.equal(inv.billing.advance, 0);
+    assert.equal(inv.invoice.inWords, 'Rupees Twenty Nine Thousand Seven Hundred Seventy Five Only');
+    const due = Math.round((new Date(inv.invoice.dueDate) - new Date(inv.invoice.invoiceDate)) / 864e5);
+    assert.equal(due, 15);
+    // Payments & invoices agrees, and the customer list doesn't count the money twice.
+    const report = (await call('GET', '/api/workspace/payments/report', null, owner)).body;
+    assert.equal(report.invoices.find((x) => x.id === inv.invoice.id).balance, 14775);
+    const card = (await call('GET', `${base}/checks`, null, owner)).body.pipeline;
+    assert.equal(card.received, 15000);
+    // A second payment clears the invoice.
+    b = (await call('POST', `${base}/payments`, { mode: 'Bank transfer' }, owner)).body;
+    assert.equal(b.balance, 0);
+    assert.equal(b.invoices[0].payStatus, 'paid');
+
+    // Deleting a payment puts the balance back (the app's delete button).
+    const extra = (await call('POST', `${base}/payments`, { amount: 100, mode: 'Cash' }, owner)).body;
+    const extraId = extra.payments.find((x) => x.amount === 100).id;
+    b = (await call('DELETE', `${base}/payments/${extraId}`, null, owner)).body;
+    assert.equal(b.payments.some((x) => x.id === extraId), false);
+    assert.equal(b.balance, 0);
+    // Production: Printed fills the ready count; then ready is set to 40.
+    let prod = (await call('PATCH', `${base}/lines/0`, { printing: 'printed' }, owner)).body;
+    assert.equal(prod.lines[0].ready, 60);
+    prod = (await call('PATCH', `${base}/lines/0`, { ready: 40 }, owner)).body;
+    assert.equal(prod.lines[0].ready, 40);
+    assert.ok(prod.lines[0].readyBy);
+    let conf = (await call('GET', '/api/workspace/customers/orders/confirmed?tab=to_dispatch', null, owner)).body;
+    assert.ok(conf.groups.some((g) => g.orders.some((o) => o.id === sc.id)));
+    // The Confirmed orders screen reads the same data from the workspace payload.
+    const ws = (await call('GET', '/api/workspace', null, owner)).body;
+    const row = ws.confirmedOrders.find((o) => o.showcaseId === sc.id);
+    assert.deepEqual([row.items[0].printing, row.items[0].readyQty, row.items[0].index, row.number, row.orderNumber], ['printed', 40, 0, 'PO-77', sc.number]);
+    // Part dispatch, then "send everything left".
+    await call('POST', '/api/workspace/dispatches', { clientName: 'Zeta Test', orderRef: `sc-${sc.id}`, items: [{ productId: p.id, name: p.name, qty: 40 }], status: 'shipped', weight: '18 kg', expectedBy: '2026-12-20' }, owner);
+    prod = (await call('GET', `${base}/production`, null, owner)).body;
+    assert.deepEqual([prod.tab, prod.sent, prod.pending, prod.lines[0].readyToSend], ['partly', 40, 20, 0]);
+    const rest = (await call('POST', '/api/workspace/dispatches', { clientName: 'Zeta Test', orderRef: `sc-${sc.id}` }, owner)).body;
+    assert.equal(rest.qtyDispatched, 20);
+    prod = (await call('GET', `${base}/production`, null, owner)).body;
+    assert.equal(prod.tab, 'dispatched');
+    assert.equal((await call('POST', '/api/workspace/dispatches', { clientName: 'Zeta Test', orderRef: `sc-${sc.id}` }, owner)).status, 400);
+    // The client sees the shipments on their link.
+    const pub = (await call('GET', `/api/showcases/${sc.slug}`)).body;
+    assert.equal(pub.deliveries.length, 2);
+    // Sourcing: ₹27,000 order, ₹19,200 to buy, ₹7,800 margin (29%).
+    const src = (await call('GET', `${base}/sourcing`, null, owner)).body;
+    assert.deepEqual([src.value, src.buy, src.margin, src.marginPct], [27000, 19200, 7800, 29]);
+    assert.equal(src.lines[0].supplierName, 'Metalworks Test');
+    // Samples: complimentary is theirs to keep, returnable comes back.
+    const comp = (await call('POST', '/api/workspace/samples', { clientName: 'Zeta Test', productName: p.name, kind: 'complimentary' }, owner)).body;
+    assert.deepEqual([comp.status, comp.returnDue], ['kept', '']);
+    const ret = (await call('POST', '/api/workspace/samples', { clientName: 'Zeta Test', productName: p.name, kind: 'returnable', returnHow: 'courier', days: 7 }, owner)).body;
+    assert.equal(ret.returnHow, 'courier');
+    assert.equal(Math.round((new Date(ret.returnDue) - Date.now()) / 864e5), 7);
+  });
+
+  await t.test('dispatch: contact, vehicle, e-way bill and stock warning', async () => {
+    await call('PUT', '/api/workspace/settings', { trackStock: true }, owner);
+    const product = (await call('GET', '/api/workspace/products', null, owner)).body.find((x) => x.trackStock);
+    const d = (await call('POST', '/api/workspace/dispatches', { clientName: 'Zeta Corp', contactName: 'Rohit', contactPhone: '9123456780', vehicleNumber: 'mh12ab1234', ewayBill: '1234 5678 9012', items: [{ productId: product.id, name: product.name, qty: Number(product.stock || 0) + 5 }] }, owner)).body;
+    assert.equal(d.vehicleNumber, 'MH12AB1234');
+    assert.equal(d.ewayBill, '1234 5678 9012');
+    assert.equal(d.warnings.length, 1);
+  });
 });

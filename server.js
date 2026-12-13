@@ -19,6 +19,7 @@ import catalogRoutes from './routes/catalog.js';
 import showcaseRoutes from './routes/showcases.js';
 import quoteRoutes from './routes/quotes.js';
 import orderRoutes from './routes/orders.js';
+import customerRoutes from './routes/customers.js';
 import workspaceRoutes from './routes/workspace.js';
 import { requireStaff } from './lib/auth.js';
 import { createWaRouter, createWaWebhookRouter } from './routes/wa.js';
@@ -97,6 +98,7 @@ app.use('/api', createSmartRateLimiter({ tier: 'public', windowMs: 60e3, max: 24
 app.use('/api/showcases', showcaseRoutes);
 app.use('/api/quotes', quoteRoutes);
 app.use('/api/orders', orderRoutes);
+app.use('/api/workspace/customers', requireStaff, customerRoutes);
 app.use('/api/workspace', requireStaff, workspaceRoutes);
 app.use('/api/wa', requireStaff, createWaRouter());
 app.use('/api/webhook/whatsapp', createWaWebhookRouter());

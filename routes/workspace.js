@@ -13,6 +13,8 @@ import { parseCatalogueUpload } from '../lib/catalogueOcr.js';
 import { optionalUser, requireManager, canSeeCosts, WORKSPACE_ROLES } from '../lib/auth.js';
 import { emitRealtime } from '../lib/infra/realtime.js';
 import { runJsonBackup } from '../lib/infra/backup.js';
+import { productionOut } from './customers.js';
+import { LEAD_LOST_REASONS, CALL_OUTCOMES, ACTIVITY_KINDS, FOLLOW_UP_KINDS, followUpBucket, last10 } from '../lib/showkaseLogic.js';
 
 const ocrUpload = multer({
   storage: multer.memoryStorage(),
@@ -32,36 +34,42 @@ function confirmedOrdersList(user) {
     totalUnits: (o.items || []).reduce((a, x) => a + num(x.qty, 0), 0),
     addedBy: o.addedBy || 'Store Owner',
   }));
+  // Showcase orders: production, ready and sent come from the order itself (printing status,
+  // ready count per line and the dispatches made against it), like Showkase.
+  const STAGE_OF = { to_dispatch: 'to_dispatch', partly: 'partly_dispatched', dispatched: 'dispatched', delivered: 'delivered' };
   const approvedShowcases = col('showcases')
-    .filter((s) => s.quoteStatus === 'approved')
+    .filter((s) => s.quoteStatus === 'approved' && !s.cancelled)
     .map((s) => {
-      const items = (s.shortlist || []).map((line) => {
-        const p = findById('products', line.productId);
-        return {
-          productId: line.productId,
-          name: p?.name || line.productName || 'Custom item',
-          qty: num(line.qty, 1),
-          mockupStatus: line.mockupStatus || s.quoteStatus || 'approved',
-          printingDone: num(line.printingDone, 0),
-          readyQty: num(line.readyQty, 0),
-        };
-      });
-      const totalUnits = items.reduce((a, x) => a + x.qty, 0);
+      const po = productionOut(s);
+      // A stage set by hand (Advance stage) still counts; whichever is further along wins.
+      const ORDER = ['to_dispatch', 'due_soon', 'partly_dispatched', 'dispatched', 'delivered'];
+      const auto = po.dueSoon ? 'due_soon' : STAGE_OF[po.tab];
+      const manual = ORDER.includes(s.productionStage) ? s.productionStage : '';
+      const stage = manual && ORDER.indexOf(manual) > ORDER.indexOf(auto) ? manual : auto;
       return {
         id: `sc-${s.id}`,
         showcaseId: s.id,
         showcaseSlug: s.slug,
         number: s.poNumber || s.number,
+        orderNumber: s.number,
+        clientPo: s.poNumber || '',
         source: 'showcase',
-        createdAt: s.updatedAt || s.createdAt,
+        createdAt: s.approvedAt || s.updatedAt || s.createdAt,
         status: s.dispatchStatus || 'confirmed',
-        productionStage: s.productionStage || 'to_dispatch',
-        dispatchedQty: num(s.dispatchedQty, 0),
-        totalUnits,
-        addedBy: s.addedBy || 'Store Owner',
-        customer: { name: s.clientName, company: s.company, email: s.email, phone: s.phone },
-        items,
-        total: s.quoteSummary?.total || 0,
+        productionStage: stage,
+        production: po.production,
+        deadline: po.deadline,
+        dispatchedQty: po.sent,
+        readyQty: po.ready,
+        totalUnits: po.ordered,
+        addedBy: s.createdBy || s.addedBy || 'Store Owner',
+        customer: { name: s.clientName, company: s.company, email: s.email, phone: s.phone, address: po.address },
+        items: po.lines.map((l) => ({
+          index: l.index, productId: l.productId, name: l.name, model: l.model, qty: l.ordered, mockupStatus: l.mockup,
+          printing: l.printing, printingBy: l.printingBy, printingAt: l.printingAt, readyQty: l.ready, readyBy: l.readyBy, readyAt: l.readyAt,
+          sent: l.sent, pending: l.pending, stock: l.stock,
+        })),
+        total: po.value,
       };
     });
 
@@ -389,6 +397,9 @@ function leadFields(b, cur = {}) {
   if (b.qty != null) out.qty = Math.max(0, Math.floor(num(b.qty, 0)));
   if (b.ownerId != null) out.ownerId = str(b.ownerId, 60);
   if (b.nextFollowUp != null) out.nextFollowUp = isoOrEmpty(b.nextFollowUp);
+  if (b.followUpKind != null) out.followUpKind = FOLLOW_UP_KINDS.includes(b.followUpKind) ? b.followUpKind : 'call';
+  if (b.expectedDate != null) out.expectedDate = isoOrEmpty(b.expectedDate).slice(0, 10);
+  if (b.lostReason != null) out.lostReason = LEAD_LOST_REASONS.some((x) => x.key === b.lostReason) ? b.lostReason : '';
   if (Array.isArray(b.tags)) out.tags = b.tags.map((x) => str(x, 40)).filter(Boolean).slice(0, 12);
   return out;
 }
@@ -402,6 +413,18 @@ const leadOut = (l) => ({
   sourceLabel: l.source,
 });
 
+const leadAct = (lead, req, a) => [{ id: code('LA'), at: new Date().toISOString(), by: staffName(req), byId: staffId(req), ...a }, ...(lead?.activities || [])].slice(0, 300);
+const lostLabel = (k) => LEAD_LOST_REASONS.find((x) => x.key === k)?.label || '';
+
+// A mobile already used by another lead or a customer (last 10 digits).
+function mobileClash(mobile, excludeId = '') {
+  const d = last10(mobile);
+  if (d.length < 10) return { lead: null, customer: null };
+  const lead = col('leads').find((l) => l.id !== excludeId && last10(l.phone) === d);
+  const customer = col('customers').find((c) => last10(c.mobile) === d) || null;
+  return { lead: lead ? { id: lead.id, name: lead.name } : null, customer: customer ? { id: customer.id, name: customer.name } : null };
+}
+
 // Designers see client contact details only when the owner allows it in settings.
 const hideContact = (req) => req.staff?.role === 'Designer' && !getSettings().designersSeeContact;
 const leadsFor = (req) => col('leads').map(leadOut).map((l) => (hideContact(req) ? { ...l, phone: '', email: '' } : l));
@@ -409,6 +432,7 @@ r.get('/leads', (req, res) => res.json(leadsFor(req)));
 r.post('/leads', (req, res) => {
   const f = leadFields(req.body || {});
   if (!f.name) return res.status(400).json({ error: 'Lead contact name is required' });
+  if (!f.phone && !f.email) return res.status(400).json({ error: 'Add a mobile or an email' });
   const row = insert('leads', {
     company: '', phone: '', email: '', city: '', requirement: '', notes: '', followUpNote: '', value: 0, tags: [],
     stage: 'new', source: 'other', temperature: 'warm', nextFollowUp: '',
@@ -416,6 +440,8 @@ r.post('/leads', (req, res) => {
     ...f,
     lastContactAt: new Date().toISOString(),
     history: leadNote(null, req, 'Lead added'),
+    activities: leadAct(null, req, { kind: 'created', body: '' }),
+    attempts: 0,
   });
   logActivity('Lead added', row.name, row.company, row.company, staffName(req));
   res.json(leadOut(row));
@@ -429,6 +455,19 @@ r.patch('/leads/:id', (req, res) => {
   if (f.nextFollowUp !== undefined && f.nextFollowUp !== cur.nextFollowUp) notes.push(f.nextFollowUp ? `Follow-up set for ${f.nextFollowUp.slice(0, 10)}` : 'Follow-up cleared');
   if (req.body?.log) notes.push(str(req.body.log, 400));
   const patch = { ...f };
+  let acts = cur.activities || [];
+  if (f.stage && f.stage !== leadStage(cur.stage)) acts = leadAct({ activities: acts }, req, { kind: 'stage', from_stage: leadStage(cur.stage), to_stage: f.stage });
+  if (f.ownerId !== undefined && f.ownerId !== (cur.ownerId || '')) {
+    const who = col('team').find((m) => m.id === f.ownerId)?.name || 'nobody';
+    acts = leadAct({ activities: acts }, req, { kind: 'assign', body: who });
+  }
+  if (f.stage === 'lost') {
+    const note = str(req.body?.lostNote, 400);
+    if (note) patch.notes = [cur.notes, `Lost: ${note}`].filter(Boolean).join('\n');
+    if (f.lostReason) notes.push(`Lost — ${lostLabel(f.lostReason)}`);
+    patch.nextFollowUp = '';
+  }
+  if (acts !== (cur.activities || [])) patch.activities = acts;
   if (notes.length) {
     patch.history = leadNote(cur, req, notes.join(' · '));
     patch.lastContactAt = new Date().toISOString();
@@ -445,12 +484,30 @@ r.post('/leads/:id/follow-up-done', (req, res) => {
   const now = new Date().toISOString();
   const updated = update('leads', cur.id, {
     nextFollowUp: next,
+    followUpKind: next ? (FOLLOW_UP_KINDS.includes(req.body?.nextKind) ? req.body.nextKind : 'call') : '',
+    activities: leadAct(cur, req, { kind: 'followup', body: `${cur.followUpKind || 'call'} done — ${note}` }),
     followUpNote: next ? str(req.body?.nextNote, 300) : '',
     lastContactAt: now,
     followUpsDone: [{ at: now, by: staffId(req) }, ...(cur.followUpsDone || [])].slice(0, 100),
     history: leadNote(cur, req, `${note}${next ? ` · next ${next.slice(0, 10)}` : ''}`),
   });
   res.json(leadOut(updated));
+});
+r.get('/leads/meta', (_req, res) => res.json({ lostReasons: LEAD_LOST_REASONS, callOutcomes: CALL_OUTCOMES, activityKinds: ACTIVITY_KINDS, followUpKinds: FOLLOW_UP_KINDS }));
+r.get('/leads/check-mobile', (req, res) => res.json(mobileClash(req.query.mobile, str(req.query.exclude, 60))));
+// "Log what happened": a call (with its outcome), WhatsApp, email, meeting, visit or a note.
+r.post('/leads/:id/activity', (req, res) => {
+  const cur = findById('leads', req.params.id);
+  if (!cur) return res.status(404).json({ error: 'Lead not found' });
+  const kind = ACTIVITY_KINDS.includes(req.body?.kind) ? req.body.kind : 'call';
+  const body = str(req.body?.body, 1000);
+  if (kind === 'note' && !body) return res.status(400).json({ error: 'Write the note' });
+  const outcome = kind === 'call' ? (CALL_OUTCOMES.some((o) => o.key === req.body?.outcome) ? req.body.outcome : 'connected') : '';
+  const now = new Date().toISOString();
+  const patch = { activities: leadAct(cur, req, { kind, outcome, body }) };
+  if (kind !== 'note') patch.lastContactAt = now;
+  if (kind === 'call') patch.attempts = num(cur.attempts, 0) + 1;
+  res.json(leadOut(update('leads', cur.id, patch)));
 });
 r.delete('/leads/:id', (req, res) => res.json({ ok: remove('leads', req.params.id) }));
 r.post('/leads/import', (req, res) => {
@@ -551,7 +608,7 @@ function formatBillNo(prefix, seqNo) {
   return `${p}${String(n).padStart(4, '0')}`;
 }
 
-function allocateInvoiceNumber(mode = 'gst') {
+export function allocateInvoiceNumber(mode = 'gst') {
   if (mode === 'proforma') return code('PRO');
   const s = getSettings();
   const isNonGst = mode === 'non_gst';
@@ -568,7 +625,7 @@ function allocateInvoiceNumber(mode = 'gst') {
 }
 
 // Older rows had only a status; a 'paid' one counts as fully received.
-function invoiceOut(inv) {
+export function invoiceOut(inv) {
   const amount = round2(inv.amount);
   const receipts = Array.isArray(inv.receipts) ? inv.receipts : (inv.status === 'paid' ? [{ id: 'legacy', amount, method: inv.method || '', at: inv.updatedAt || inv.createdAt, ref: '' }] : []);
   const received = round2(receipts.reduce((a, x) => a + num(x.amount, 0), 0));
@@ -907,18 +964,41 @@ r.get('/dispatches', (_req, res) => res.json(col('dispatches').map(dispatchOut))
 r.post('/dispatches', (req, res) => {
   const clientName = str(req.body.clientName, 120);
   if (!clientName) return res.status(400).json({ error: 'Client name is required' });
-  const items = Array.isArray(req.body.items) ? req.body.items.slice(0, 60).map((i) => ({ productId: str(i.productId, 60), name: str(i.name, 160), qty: Math.max(0, Math.floor(num(i.qty, 0))) })).filter((i) => i.qty > 0) : [];
+  let items = Array.isArray(req.body.items) ? req.body.items.slice(0, 60).map((i) => ({ productId: str(i.productId, 60), name: str(i.name, 160), qty: Math.max(0, Math.floor(num(i.qty, 0))) })).filter((i) => i.qty > 0) : [];
+  // Dispatch from a confirmed order with nothing picked: send everything left (Showkase default).
+  const orderRef = str(req.body.orderRef, 60);
+  if (orderRef.startsWith('sc-') && !items.length && req.body.qtyDispatched == null) {
+    const sc = findById('showcases', orderRef.slice(3));
+    if (sc) {
+      const sent = {};
+      for (const d of col('dispatches').filter((x) => x.orderRef === orderRef && dispatchStatus(x.status) !== 'cancelled')) for (const it of d.items || []) sent[it.productId] = num(sent[it.productId]) + num(it.qty);
+      items = (sc.shortlist || []).map((l) => {
+        const left = Math.max(0, Math.floor(num(l.qty, 0)) - num(sent[l.productId]));
+        sent[l.productId] = Math.max(0, num(sent[l.productId]) - Math.floor(num(l.qty, 0)));
+        return { productId: l.productId, name: findById('products', l.productId)?.name || '', qty: left };
+      }).filter((i) => i.qty > 0);
+      if (!items.length) return res.status(400).json({ error: 'Everything on this order has already been sent.' });
+    }
+  }
   const row = insert('dispatches', {
     challanNumber: str(req.body.challanNumber || code('DC'), 40),
     orderNumber: str(req.body.orderNumber, 40),
     orderRef: str(req.body.orderRef, 60),
     clientName,
-    address: str(req.body.address, 400),
+    address: str(req.body.address || req.body.deliveryAddress, 400),
+    contactName: str(req.body.contactName, 120),
+    contactPhone: str(req.body.contactPhone, 30),
+    vehicleNumber: str(req.body.vehicleNumber, 30).toUpperCase(),
+    ewayBill: str(req.body.ewayBill, 30),
+    reference: str(req.body.reference, 80),
     courier: str(req.body.courier || 'BlueDart Surface', 60),
     awb: str(req.body.awb, 60),
     trackingUrl: str(req.body.trackingUrl, 300),
     boxes: Math.max(1, num(req.body.boxes, 1)),
     weightKg: Math.max(0, num(req.body.weightKg, 0)),
+    weight: str(req.body.weight, 30),
+    expectedBy: str(req.body.expectedBy, 10),
+    showToClient: req.body.showToClient !== false,
     items,
     qtyDispatched: items.length ? items.reduce((a, i) => a + i.qty, 0) : num(req.body.qtyDispatched, 0),
     status: dispatchStatus(req.body.status === 'dispatched' ? 'shipped' : req.body.status),
@@ -928,7 +1008,11 @@ r.post('/dispatches', (req, res) => {
   });
   syncOrderDispatch(row.orderRef);
   logActivity('Dispatch created', `${row.qtyDispatched} pcs`, row.challanNumber, clientName, staffName(req));
-  res.json(dispatchOut(row));
+  // Sending more than is in stock is allowed, with a warning (Stock will go negative).
+  const warnings = items.map((i) => ({ i, p: i.productId ? findById('products', i.productId) : null }))
+    .filter(({ i, p }) => p && getSettings().trackStock !== false && p.trackStock && num(p.stock, 0) < i.qty)
+    .map(({ i, p }) => `${p.name}: only ${num(p.stock, 0)} in stock. Stock will go negative.`);
+  res.json({ ...dispatchOut(row), warnings });
 });
 r.patch('/dispatches/:id', (req, res) => {
   const cur = findById('dispatches', req.params.id);
@@ -939,7 +1023,9 @@ r.patch('/dispatches/:id', (req, res) => {
     if (patch.status === 'shipped' && !cur.shippedAt) patch.shippedAt = new Date().toISOString();
     if (patch.status === 'delivered') patch.deliveredAt = new Date().toISOString();
   }
-  for (const [k, n] of [['awb', 60], ['courier', 60], ['trackingUrl', 300], ['notes', 400]]) if (req.body[k] != null) patch[k] = str(req.body[k], n);
+  for (const [k, n] of [['awb', 60], ['courier', 60], ['trackingUrl', 300], ['notes', 400], ['contactName', 120], ['contactPhone', 30], ['address', 400], ['ewayBill', 30], ['reference', 80], ['weight', 30], ['expectedBy', 10]]) if (req.body[k] != null) patch[k] = str(req.body[k], n);
+  if (typeof req.body.showToClient === 'boolean') patch.showToClient = req.body.showToClient;
+  if (req.body.vehicleNumber != null) patch.vehicleNumber = str(req.body.vehicleNumber, 30).toUpperCase();
   const updated = update('dispatches', cur.id, patch);
   syncOrderDispatch(updated.orderRef);
   res.json(dispatchOut(updated));
@@ -961,7 +1047,10 @@ r.post('/samples', (req, res) => {
   const clientName = str(req.body.clientName, 120);
   const productName = str(req.body.productName, 120);
   if (!clientName || !productName) return res.status(400).json({ error: 'Client and product name are required' });
-  const days = num(getSettings().samplePickupDays, 15);
+  const days = num(req.body.days, num(getSettings().samplePickupDays, 15));
+  // Returnable comes back; Complimentary and Branded are theirs to keep (no pick-up reminder).
+  const kind = ['returnable', 'complimentary', 'branded'].includes(req.body.kind) ? req.body.kind : 'returnable';
+  const returnable = kind === 'returnable';
   const codes = Array.isArray(req.body.pieceCodes) ? req.body.pieceCodes.map((x) => str(x, 40)).filter(Boolean).slice(0, 50) : [];
   const row = insert('samples', {
     clientName,
@@ -971,9 +1060,13 @@ r.post('/samples', (req, res) => {
     productName,
     qty: Math.max(1, num(req.body.qty, codes.length || 1)),
     pieceCodes: codes,
-    status: 'out',
+    kind,
+    returnHow: returnable && ['we_collect', 'client_sends', 'courier'].includes(req.body.returnHow) ? req.body.returnHow : returnable ? 'we_collect' : '',
+    showcaseId: str(req.body.showcaseId, 60),
+    customerId: str(req.body.customerId, 60),
+    status: returnable ? 'out' : 'kept',
     lentAt: new Date().toISOString(),
-    returnDue: isoOrEmpty(req.body.returnDue) || new Date(Date.now() + days * dayMs).toISOString(),
+    returnDue: returnable ? (isoOrEmpty(req.body.returnDue) || new Date(Date.now() + days * dayMs).toISOString()) : '',
     givenBy: staffName(req),
     givenById: staffId(req),
     notes: str(req.body.notes, 300),
@@ -1783,6 +1876,7 @@ r.get('/follow-ups', (req, res) => {
     overdue: pending.filter((l) => new Date(l.nextFollowUp) < startToday),
     today: pending.filter((l) => new Date(l.nextFollowUp) >= startToday && new Date(l.nextFollowUp) < endToday),
     upcoming: pending.filter((l) => new Date(l.nextFollowUp) >= endToday),
+    buckets: ['overdue', 'today', 'tomorrow', 'week', 'later'].map((key) => ({ key, leads: pending.filter((l) => followUpBucket(l.nextFollowUp) === key) })),
     doneToday,
   });
 });

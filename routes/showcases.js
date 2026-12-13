@@ -8,6 +8,7 @@ import { isTokenRevoked } from '../lib/infra/redisClient.js';
 import { withMeta } from './catalog.js';
 import { UPLOAD_DIR } from './uploads.js';
 import { unitPrice, round2 } from '../lib/pricing.js';
+import { quoteTotals, gstMode, quoteExpired, amountInWords, DEFAULT_QUOTE_TERMS, last10 } from '../lib/showkaseLogic.js';
 
 const mockupMemUpload = multer({
   storage: multer.memoryStorage(),
@@ -64,11 +65,24 @@ export function hydrateShowcase(sc, user) {
 
   const subtotal = round2(shortlist.reduce((a, x) => a + x.total, 0));
   const discountPct = Math.max(0, Math.min(50, Number(sc.discountPct) || 0));
-  const discount = round2((subtotal * discountPct) / 100);
-  const taxable = Math.max(0, subtotal - discount);
-  const gstRate = Number(getSettings().gstRate ?? 18);
-  const gst = round2((taxable * gstRate) / 100);
-  const total = Math.round(taxable + gst);
+  const settings = getSettings();
+  const gstRate = Number(settings.gstRate ?? 18);
+  const indian = (settings.country || 'India') === 'India';
+  // Split CGST + SGST / IGST when the setting is on (or the quote overrides it).
+  const split = sc.taxMode ? sc.taxMode !== 'single' : settings.cgstSgst !== false;
+  const mode = !split ? 'single' : (sc.taxMode && sc.taxMode !== 'auto' ? sc.taxMode : gstMode(indian, settings.gstin, sc.clientGstin));
+  const totals = quoteTotals(
+    shortlist.map((x) => ({ amount: x.total, tax_rate: byId[x.productId]?.gstRate ?? null })),
+    {
+      discount: round2((subtotal * discountPct) / 100) + Math.max(0, Number(sc.discountAmount) || 0),
+      charges: Math.max(0, Number(sc.charges) || 0),
+      defaultRate: gstRate,
+      mode,
+      taxLabel: settings.taxName || 'GST',
+      roundOff: settings.roundOff !== false,
+    },
+  );
+  const { discount, gst, total } = totals;
 
   return {
     ...sc,
@@ -83,8 +97,43 @@ export function hydrateShowcase(sc, user) {
       total,
       itemCount: shortlist.length,
       totalUnits: shortlist.reduce((a, x) => a + x.qty, 0),
+      taxable: totals.taxable,
+      charges: totals.charges,
+      chargesLabel: sc.chargesLabel || 'Delivery',
+      taxes: totals.taxes,
+      taxMode: totals.mode,
+      roundOff: totals.round_off,
+      inWords: indian ? amountInWords(total) : '',
+      zeroPriced: shortlist.filter((x) => !(x.unit > 0)).map((x) => x.productName),
     },
+    quoteTerms: sc.quoteTerms || settings.quoteTerms || DEFAULT_QUOTE_TERMS,
+    // Shipments the client can see on their link ("where is my order?").
+    deliveries: col('dispatches').filter((d) => d.orderRef === `sc-${sc.id}` && d.showToClient !== false && d.status !== 'cancelled').map((d) => ({
+      id: d.id, number: d.challanNumber, status: d.status, courier: d.courier, awb: d.awb, trackingUrl: d.trackingUrl,
+      qty: d.qtyDispatched, shippedAt: d.shippedAt || d.createdAt, deliveredAt: d.deliveredAt || null, expectedBy: d.expectedBy || '',
+    })),
+    quoteExpired: quoteExpired(sc.quoteValidUntil),
   };
+}
+
+const LINE_MOCKUP = ['pending', 'approved', 'changes', 'client_design'];
+const dayIso = (d) => new Date(Date.now() + 5.5 * 36e5 + d * 864e5).toISOString().slice(0, 10);
+function quoteSentFields(validityDays) {
+  return { quoteSentAt: new Date().toISOString(), quoteValidUntil: dayIso(Math.max(1, Number(validityDays) || 14)) };
+}
+
+// When a client approves, their open lead (same mobile) turns Won by itself.
+function markLeadWon(sc, total) {
+  const phone = last10(sc.phone);
+  const lead = phone && col('leads').find((l) => last10(l.phone) === phone && !['won', 'lost'].includes(l.stage));
+  if (!lead) return false;
+  const now = new Date().toISOString();
+  update('leads', lead.id, {
+    stage: 'won', wonAt: now, lastContactAt: now, showcaseId: sc.id,
+    history: [{ at: now, by: 'Showcase', note: `Won — order approved (${sc.number})` }, ...(lead.history || [])].slice(0, 200),
+    activities: [{ id: `${Date.now().toString(36)}`, kind: 'won', body: `order ${sc.number} approved · ₹${Math.round(total).toLocaleString('en-IN')}`, at: now }, ...(lead.activities || [])].slice(0, 300),
+  });
+  return true;
 }
 
 r.get('/', requireStaff, (req, res) => {
@@ -94,8 +143,10 @@ r.get('/', requireStaff, (req, res) => {
 r.get('/:slug', (req, res) => {
   const sc = col('showcases').find((x) => x.slug === req.params.slug || x.id === req.params.slug);
   if (!sc) return res.status(404).json({ error: 'Showcase not found' });
-  if (req.query.track === '1') {
-    update('showcases', sc.id, { views: (sc.views || 0) + 1, lastViewedAt: new Date().toISOString() });
+  // The team opening the link isn't counted as the client opening it.
+  if (req.query.track === '1' && !staffForToken(readTokenFromReq(req))) {
+    const now = new Date().toISOString();
+    update('showcases', sc.id, { views: (sc.views || 0) + 1, lastViewedAt: now, ...(sc.firstViewedAt ? {} : { firstViewedAt: now }) });
   }
   res.json(hydrateShowcase(sc, req.user));
 });
@@ -118,7 +169,7 @@ r.post('/', requireStaff, (req, res) => {
     selections: i.selections && typeof i.selections === 'object' ? i.selections : {},
     brandingNote: s(i.brandingNote, 300),
     mockupUrl: s(i.mockupUrl, 500),
-    mockupStatus: ['pending', 'approved', 'changes'].includes(i.mockupStatus) ? i.mockupStatus : 'pending',
+    mockupStatus: LINE_MOCKUP.includes(i.mockupStatus) ? i.mockupStatus : 'pending',
     mockupFeedback: s(i.mockupFeedback, 300),
     mockupPlacement: i.mockupPlacement && typeof i.mockupPlacement === 'object' ? i.mockupPlacement : null,
   })).filter((i) => i.productId) : [];
@@ -134,12 +185,17 @@ r.post('/', requireStaff, (req, res) => {
     budgetLabel: s(b.budgetLabel, 60),
     notes: s(b.notes, 1000),
     discountPct: Math.max(0, Math.min(50, Number(b.discountPct) || 0)),
-    validityDays: Math.max(1, Math.min(90, Number(b.validityDays) || 14)),
+    validityDays: Math.max(1, Math.min(90, Number(b.validityDays) || Number(getSettings().quoteValidityDays) || 14)),
+    customerId: s(b.customerId, 60),
+    clientGstin: s(b.clientGstin, 20).toUpperCase(),
+    source: ['whatsapp', 'website', 'team'].includes(b.source) ? b.source : 'team',
+    createdBy: req.staff?.id || req.user?.id || '',
     productIds,
     customPrices: b.customPrices && typeof b.customPrices === 'object' ? b.customPrices : {},
     shortlist,
     quoteStatus: shortlist.length ? 'sent' : 'draft',
     quoteVersion: 1,
+    ...(shortlist.length ? quoteSentFields(Number(b.validityDays) || Number(getSettings().quoteValidityDays) || 14) : {}),
     poNumber: '',
     approvedBy: '',
     views: 0,
@@ -155,18 +211,39 @@ r.patch('/:slug', async (req, res) => {
   const t = readTokenFromReq(req);
   const staff = t && !(await isTokenRevoked(t.jti)) ? staffForToken(t) : null;
   const raw = req.body || {};
-  const b = staff ? raw : Object.fromEntries(Object.entries(raw).filter(([k]) => ['shortlist', 'quoteStatus', 'approvedBy', 'poNumber'].includes(k)));
+  const b = staff ? raw : Object.fromEntries(Object.entries(raw).filter(([k]) => ['shortlist', 'quoteStatus', 'approvedBy', 'poNumber', 'submitShortlist', 'clientMessage', 'approvalNote'].includes(k)));
+  // While a quote is open the client's shortlist is locked.
+  if (!staff && Array.isArray(b.shortlist) && ['sent', 'approved'].includes(sc.quoteStatus)) delete b.shortlist;
   if (!staff && b.quoteStatus && !['approved', 'changes_requested'].includes(b.quoteStatus)) delete b.quoteStatus;
   const patch = {};
-  for (const k of ['title', 'clientName', 'company', 'phone', 'email', 'budgetLabel', 'notes', 'poNumber', 'approvedBy']) {
-    if (k in b) patch[k] = s(b[k], 1000);
+  for (const k of ['title', 'clientName', 'company', 'phone', 'email', 'budgetLabel', 'notes', 'poNumber', 'approvedBy', 'clientMessage', 'approvalNote', 'chargesLabel', 'quoteTerms', 'customerId']) {
+    if (k in b) patch[k] = s(b[k], k === 'quoteTerms' ? 2000 : 1000);
   }
+  if ('clientGstin' in b) patch.clientGstin = s(b.clientGstin, 20).toUpperCase();
+  if ('charges' in b) patch.charges = Math.max(0, Number(b.charges) || 0);
+  if ('discountAmount' in b) patch.discountAmount = Math.max(0, Number(b.discountAmount) || 0);
+  if (['auto', 'single', 'cgst_sgst', 'igst'].includes(b.taxMode)) patch.taxMode = b.taxMode === 'auto' ? '' : b.taxMode;
+  if (staff && typeof b.cancelled === 'boolean') patch.cancelled = b.cancelled;
+  if (staff && typeof b.mockupsOff === 'boolean') patch.mockupsOff = b.mockupsOff;
+  if (staff && typeof b.linkClosed === 'boolean') patch.linkClosed = b.linkClosed;
+  if (b.submitShortlist === true) patch.shortlistSubmittedAt = new Date().toISOString();
   if ('discountPct' in b) patch.discountPct = Math.max(0, Math.min(50, Number(b.discountPct) || 0));
   if (Array.isArray(b.productIds)) patch.productIds = b.productIds.map((x) => s(x, 60)).filter(Boolean);
   if (b.customPrices && typeof b.customPrices === 'object') patch.customPrices = b.customPrices;
   if (['draft', 'sent', 'approved', 'changes_requested'].includes(b.quoteStatus)) {
     patch.quoteStatus = b.quoteStatus;
-    if (b.quoteStatus === 'sent') patch.quoteVersion = (sc.quoteVersion || 1) + 1;
+    const now = new Date().toISOString();
+    if (b.quoteStatus === 'sent') {
+      patch.quoteVersion = (sc.quoteVersion || 1) + 1;
+      Object.assign(patch, quoteSentFields(sc.validityDays));
+    }
+    if (b.quoteStatus === 'changes_requested') patch.changesRequestedAt = now;
+    if (b.quoteStatus === 'approved' && sc.quoteStatus !== 'approved') {
+      patch.approvedAt = now;
+      // Team approving on the client's behalf (e.g. approved by phone).
+      if (staff) patch.approvedOnBehalf = true;
+    }
+    if (b.quoteStatus === 'draft' && sc.quoteStatus === 'sent') patch.quoteWithdrawnAt = now;
   }
   if (Array.isArray(b.shortlist)) {
     patch.shortlist = b.shortlist.slice(0, 40).map((i) => ({
@@ -175,15 +252,20 @@ r.patch('/:slug', async (req, res) => {
       selections: i.selections && typeof i.selections === 'object' ? i.selections : {},
       brandingNote: s(i.brandingNote, 300),
       mockupUrl: s(i.mockupUrl, 500),
-      mockupStatus: ['pending', 'approved', 'changes'].includes(i.mockupStatus) ? i.mockupStatus : 'pending',
+      mockupStatus: LINE_MOCKUP.includes(i.mockupStatus) ? i.mockupStatus : 'pending',
       mockupFeedback: s(i.mockupFeedback, 300),
       mockupPlacement: i.mockupPlacement && typeof i.mockupPlacement === 'object' ? i.mockupPlacement : null,
+      mockupNotNeeded: i.mockupNotNeeded === true,
+      clientUnit: i.clientUnit != null && Number.isFinite(Number(i.clientUnit)) ? Number(i.clientUnit) : undefined,
     })).filter((i) => i.productId);
+    const changed = patch.shortlist.some((i) => i.mockupStatus === 'changes' || i.mockupStatus === 'approved');
+    if (changed) patch.mockupUpdatedAt = new Date().toISOString();
   }
+  const prevStatus = sc.quoteStatus; // update() changes the stored object in place
   const updated = update('showcases', sc.id, patch);
-  if (patch.quoteStatus === 'approved') {
+  if (patch.quoteStatus === 'approved' && prevStatus !== 'approved') {
     const hydrated = hydrateShowcase(updated, req.user);
-    if (!col('leads').some((l) => l.showcaseId === sc.id)) {
+    if (!col('leads').some((l) => l.showcaseId === sc.id) && !markLeadWon(updated, hydrated.quoteSummary.total)) {
       insert('leads', {
         name: updated.approvedBy || updated.clientName,
         company: updated.company,
@@ -248,7 +330,7 @@ r.post('/:slug/mockup', (req, res) => {
       currentList[idx] = {
         ...currentList[idx],
         mockupUrl,
-        mockupStatus: 'pending',
+        mockupStatus: staff ? 'pending' : 'client_design',
         mockupPlacement: placement,
         ...(brandingNote ? { brandingNote } : {}),
       };
@@ -259,13 +341,13 @@ r.post('/:slug/mockup', (req, res) => {
         selections: {},
         brandingNote,
         mockupUrl,
-        mockupStatus: 'pending',
+        mockupStatus: staff ? 'pending' : 'client_design',
         mockupFeedback: '',
         mockupPlacement: placement,
       });
     }
 
-    const updated = update('showcases', sc.id, { shortlist: currentList });
+    const updated = update('showcases', sc.id, { shortlist: currentList, mockupUpdatedAt: new Date().toISOString() });
     const existingCount = col('mockups').filter((m) => m.showcaseSlug === sc.slug && m.productId === productId).length;
     const mockupRow = insert('mockups', {
       title: `${prod.name} · ${clientActor} logo`,
