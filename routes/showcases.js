@@ -8,7 +8,8 @@ import { isTokenRevoked } from '../lib/infra/redisClient.js';
 import { withMeta } from './catalog.js';
 import { UPLOAD_DIR } from './uploads.js';
 import { unitPrice, round2 } from '../lib/pricing.js';
-import { quoteTotals, gstMode, quoteExpired, amountInWords, DEFAULT_QUOTE_TERMS, last10 } from '../lib/showkaseLogic.js';
+import { quoteTotals, gstMode, quoteExpired, amountInWords, DEFAULT_QUOTE_TERMS, last10, giftBuild } from '../lib/showkaseLogic.js';
+import { rateLimit } from '../lib/rateLimit.js';
 
 const mockupMemUpload = multer({
   storage: multer.memoryStorage(),
@@ -211,7 +212,7 @@ r.patch('/:slug', async (req, res) => {
   const t = readTokenFromReq(req);
   const staff = t && !(await isTokenRevoked(t.jti)) ? staffForToken(t) : null;
   const raw = req.body || {};
-  const b = staff ? raw : Object.fromEntries(Object.entries(raw).filter(([k]) => ['shortlist', 'quoteStatus', 'approvedBy', 'poNumber', 'submitShortlist', 'clientMessage', 'approvalNote'].includes(k)));
+  const b = staff ? raw : Object.fromEntries(Object.entries(raw).filter(([k]) => ['shortlist', 'quoteStatus', 'approvedBy', 'poNumber', 'submitShortlist', 'clientMessage', 'approvalNote', 'approvalFiles'].includes(k)));
   // While a quote is open the client's shortlist is locked.
   if (!staff && Array.isArray(b.shortlist) && ['sent', 'approved'].includes(sc.quoteStatus)) delete b.shortlist;
   if (!staff && b.quoteStatus && !['approved', 'changes_requested'].includes(b.quoteStatus)) delete b.quoteStatus;
@@ -220,6 +221,13 @@ r.patch('/:slug', async (req, res) => {
     if (k in b) patch[k] = s(b[k], k === 'quoteTerms' ? 2000 : 1000);
   }
   if ('clientGstin' in b) patch.clientGstin = s(b.clientGstin, 20).toUpperCase();
+  // Files the client attaches when approving (their PO, final artwork…): only our own uploads.
+  if (Array.isArray(b.approvalFiles)) {
+    patch.approvalFiles = b.approvalFiles
+      .filter((f) => f && typeof f.url === 'string' && /^\/uploads\/[\w.-]+$/.test(f.url))
+      .slice(0, 5)
+      .map((f) => ({ url: f.url, name: s(f.name || f.url.split('/').pop(), 120), at: new Date().toISOString() }));
+  }
   if ('charges' in b) patch.charges = Math.max(0, Number(b.charges) || 0);
   if ('discountAmount' in b) patch.discountAmount = Math.max(0, Number(b.discountAmount) || 0);
   if (['auto', 'single', 'cgst_sgst', 'igst'].includes(b.taxMode)) patch.taxMode = b.taxMode === 'auto' ? '' : b.taxMode;
@@ -376,6 +384,46 @@ r.delete('/:slug', requireStaff, (req, res) => {
   const sc = col('showcases').find((x) => x.slug === req.params.slug || x.id === req.params.slug);
   if (!sc) return res.status(404).json({ error: 'Showcase not found' });
   res.json({ ok: remove('showcases', sc.id) });
+});
+
+// ---- Gift box a client builds themselves (public link /gift/:id) ----
+const giftProduct = (id) => { const p = findById('products', id); return p && p.active !== false ? p : null; };
+function giftBoxPublic(box) {
+  return {
+    id: box.id, name: box.name, tag: box.tag || '', description: box.description || '', minQty: Math.max(1, Number(box.minQty) || 1),
+    basePackaging: Number(box.basePackaging) || 0, photos: box.photos || [],
+    slots: (box.slots || []).map((s, i) => ({
+      index: i, label: s.label || `Item ${i + 1}`, required: s.required !== false, maxPick: Math.max(1, Number(s.maxPick) || 1),
+      products: (s.productIds || []).map(giftProduct).filter(Boolean).map((p) => ({ id: p.id, name: p.name, image: (p.images || [])[0] || '', price: unitPrice(p, Math.max(1, Number(box.minQty) || 1)) })),
+    })),
+  };
+}
+r.get('/gift-box/:id', (req, res) => {
+  const box = findById('giftBoxes', req.params.id);
+  if (!box || box.active === false) return res.status(404).json({ error: 'This gift box is not available.' });
+  res.json(giftBoxPublic(box));
+});
+r.post('/gift-box/:id/build', rateLimit({ tier: 'giftBuild', windowMs: 10 * 60e3, max: 20 }), (req, res) => {
+  const box = findById('giftBoxes', req.params.id);
+  if (!box || box.active === false) return res.status(404).json({ error: 'This gift box is not available.' });
+  const b = req.body || {};
+  const name = s(b.name, 120); const phone = s(b.phone, 20); const email = s(b.email, 120);
+  if (!name) return res.status(400).json({ error: 'Please add your name.' });
+  if (last10(phone).length < 10 && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return res.status(400).json({ error: 'Please add a mobile number or email.' });
+  const calc = giftBuild(box, Array.isArray(b.picks) ? b.picks : [], b.qty, (id, q) => { const p = giftProduct(id); return p ? unitPrice(p, q) : null; });
+  if (calc.problems.length) return res.status(400).json({ error: calc.problems[0], problems: calc.problems });
+  const lines = calc.lines.map((l) => ({ ...l, name: giftProduct(l.productId)?.name || '' }));
+  const summary = lines.map((l) => `${l.slotLabel}: ${l.name}`).join('; ');
+  const build = insert('giftBuilds', {
+    number: code('GB'), boxId: box.id, boxName: box.name, name, phone, email, company: s(b.company, 120), note: s(b.note, 600),
+    qty: calc.qty, perBox: calc.perBox, total: calc.total, packaging: calc.packaging, lines, status: 'new',
+  });
+  insert('leads', {
+    name, company: build.company, phone, email, source: 'Gift box builder', stage: 'new', temperature: 'hot', value: calc.total,
+    requirement: `${calc.qty} × ${box.name} (${summary})`, tags: ['gift box'], giftBuildId: build.id,
+    message: `Built ${box.name}: ${summary}. ${calc.qty} boxes at ₹${calc.perBox} each.${build.note ? ` Note: ${build.note}` : ''}`,
+  });
+  res.json({ ok: true, number: build.number, perBox: calc.perBox, total: calc.total });
 });
 
 export default r;

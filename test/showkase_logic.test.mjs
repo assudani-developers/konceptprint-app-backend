@@ -178,3 +178,45 @@ test('production, confirmed tabs and sourcing margin', async () => {
   const s = m.sourcingSummary([{ unit: 450, qty: 60, cost: 320 }]);
   assert.deepEqual([s.value, s.buy, s.margin, s.marginPct], [27000, 19200, 7800, 29]);
 });
+
+test('production schedule: status, dates, late days, artwork wait', async () => {
+  const L = await import('../lib/showkaseLogic.js');
+  const today = new Date(2026, 11, 13);
+  const s = L.lineSchedule(null, { artwork: { done: 60 }, sourcing: { done: 20 } }, 60, '2026-12-14', { today });
+  assert.deepEqual(s.steps.map((x) => x.status), ['done', 'in_progress', 'not_started', 'not_started']);
+  assert.deepEqual(s.steps.map((x) => x.date), ['2026-12-09', '2026-12-11', '2026-12-13', '2026-12-14']);
+  assert.equal(s.current, 'sourcing');
+  assert.equal(s.lateDays, 2);
+  const w = L.lineSchedule(null, {}, 10, '', { artworkOk: false, today });
+  assert.equal(w.steps[0].status, 'waiting_artwork');
+  assert.equal(w.lateDays, 0);
+});
+
+test('lead import: read xlsx and csv, guess columns', async () => {
+  const { readSheet } = await import('../lib/sheetRead.js');
+  const L = await import('../lib/showkaseLogic.js');
+  // A tiny stored (uncompressed) zip with the parts of an .xlsx the reader needs.
+  const files = {
+    'xl/workbook.xml': '<workbook><sheets><sheet name="Leads" sheetId="1" r:id="rId1"/></sheets></workbook>',
+    'xl/_rels/workbook.xml.rels': '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>',
+    'xl/sharedStrings.xml': '<sst><si><t>Contact Person</t></si><si><t>Mobile No</t></si><si><t>Firm</t></si><si><t>Rohit &amp; Co</t></si></sst>',
+    'xl/worksheets/sheet1.xml': '<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v>2</v></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Rohit</t></is></c><c r="B2"><v>9000000001</v></c><c r="C2" t="s"><v>3</v></c></row></sheetData></worksheet>',
+  };
+  const locals = []; const central = []; let off = 0;
+  for (const [name, text] of Object.entries(files)) {
+    const n = Buffer.from(name); const d = Buffer.from(text);
+    const h = Buffer.alloc(30); h.writeUInt32LE(0x04034b50, 0); h.writeUInt32LE(d.length, 18); h.writeUInt32LE(d.length, 22); h.writeUInt16LE(n.length, 26);
+    locals.push(h, n, d);
+    const c = Buffer.alloc(46); c.writeUInt32LE(0x02014b50, 0); c.writeUInt32LE(d.length, 20); c.writeUInt32LE(d.length, 24); c.writeUInt16LE(n.length, 28); c.writeUInt32LE(off, 42);
+    central.push(c, n);
+    off += 30 + n.length + d.length;
+  }
+  const cd = Buffer.concat(central);
+  const e = Buffer.alloc(22); e.writeUInt32LE(0x06054b50, 0); e.writeUInt16LE(4, 8); e.writeUInt16LE(4, 10); e.writeUInt32LE(cd.length, 12); e.writeUInt32LE(off, 16);
+  const rows = readSheet(Buffer.concat([...locals, cd, e]), 'leads.xlsx');
+  assert.deepEqual(rows, [['Contact Person', 'Mobile No', 'Firm'], ['Rohit', '9000000001', 'Rohit & Co']]);
+  assert.deepEqual(readSheet(Buffer.from('Name,Phone\n"Neha, Wipro",9000000002\n'), 'a.csv'), [['Name', 'Phone'], ['Neha, Wipro', '9000000002']]);
+  const g = L.guessLeadColumns(rows[0]);
+  assert.equal(g.name, 0); assert.equal(g.phone, 1); assert.equal(g.company, 2); assert.equal(g.email, -1);
+  assert.equal(L.parseSheetDate(46004), '2025-12-13');
+});

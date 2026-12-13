@@ -1,7 +1,7 @@
 // Customers & showcases: every customer with their orders (showcases), each order's stage,
 // progress steps and "what's next", matched to Showkase's rules in lib/showkaseLogic.js.
 import { Router } from 'express';
-import { col, findById, insert, update, remove, getSettings, code } from '../lib/db.js';
+import { col, findById, insert, update, remove, getSettings, setSettings, code } from '../lib/db.js';
 import { allocateInvoiceNumber, invoiceOut } from './workspace.js';
 import { canSeeCosts } from '../lib/auth.js';
 import { hydrateShowcase } from './showcases.js';
@@ -9,6 +9,7 @@ import {
   orderPipeline, latestOrder, defaultOrderTab, ORDER_STAGES, STAGE_STEPS, last10, isGstin, gstinState, r2,
   allocateOrderPayments, PAYMENT_MODES, invoiceTaxMode, quoteTotals, amountInWords, GST_STATES,
   PRINTING, lineProgress, stateCode, confirmedTab, dueSoon, productionBucket, sourcingSummary,
+  cleanProductionSteps, lineSchedule, PRODUCTION_SOURCES, STEP_STATUS,
 } from '../lib/showkaseLogic.js';
 
 const r = Router();
@@ -508,6 +509,77 @@ r.patch('/order/:id/lines/:index', (req, res) => {
   list[i] = line;
   const updated = update('showcases', sc.id, { shortlist: list });
   res.json(productionOut(updated));
+});
+
+// ---- Production schedule: every open line through the workspace's steps ----
+const productionSteps = () => cleanProductionSteps(getSettings().productionSteps);
+function scheduleOut(sc, today = new Date()) {
+  const po = productionOut(sc);
+  const defs = productionSteps();
+  const lines = po.lines.map((l) => {
+    const raw = (sc.shortlist || [])[l.index] || {};
+    const sch = lineSchedule(defs, raw.steps || {}, l.ordered, sc.deadline, { artworkOk: l.mockup === 'approved' || l.mockup === 'not_needed', today });
+    return { ...l, source: PRODUCTION_SOURCES[raw.source] ? raw.source : 'in_house', ...sch };
+  });
+  const lateDays = Math.max(0, ...lines.filter((l) => l.pending > 0).map((l) => l.lateDays));
+  return { ...po, lines, lateDays };
+}
+
+r.get('/production/steps', (_req, res) => res.json({ steps: productionSteps(), sources: PRODUCTION_SOURCES, statuses: STEP_STATUS }));
+r.put('/production/steps', (req, res) => {
+  if (!canSeeCosts(req.staff)) return res.status(403).json({ error: 'Only owners, admins and managers can change production steps.' });
+  const steps = cleanProductionSteps(req.body?.steps);
+  if (new Set(steps.map((s) => s.key)).size !== steps.length) return res.status(400).json({ error: 'Two steps have the same key.' });
+  setSettings({ ...getSettings(), productionSteps: steps });
+  res.json({ steps });
+});
+
+r.get('/production/schedule', (req, res) => {
+  const q = str(req.query.q, 80).toLowerCase();
+  const weekEnd = new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
+  const orders = col('showcases')
+    .filter((sc) => sc.quoteStatus === 'approved' && !sc.cancelled)
+    .map((sc) => scheduleOut(sc))
+    .filter((o) => o.pending > 0)
+    .filter((o) => !q || [o.number, o.title, o.clientName, o.company, ...o.lines.map((l) => l.name)].join(' ').toLowerCase().includes(q));
+  const bucket = (o) => (o.lateDays > 0 ? 'late' : !o.deadline ? 'no_deadline' : o.deadline <= weekEnd ? 'this_week' : 'on_track');
+  const counts = { all: orders.length, late: 0, this_week: 0, on_track: 0, no_deadline: 0 };
+  for (const o of orders) counts[bucket(o)] += 1;
+  const show = req.query.view && req.query.view !== 'all' ? orders.filter((o) => bucket(o) === req.query.view) : orders;
+  show.sort((a, b) => b.lateDays - a.lateDays || String(a.deadline || '9999').localeCompare(String(b.deadline || '9999')));
+  res.json({ counts, orders: show.map((o) => ({ ...o, bucket: bucket(o) })), steps: productionSteps(), sources: PRODUCTION_SOURCES, statuses: STEP_STATUS });
+});
+
+// Update one step of one line: how many are done, skip it, or where the line is made.
+r.patch('/order/:id/lines/:index/steps', (req, res) => {
+  const sc = findOrder(req.params.id);
+  if (!sc) return res.status(404).json({ error: 'Order not found' });
+  const i = Math.floor(num(req.params.index, -1));
+  const list = [...(sc.shortlist || [])];
+  if (!list[i]) return res.status(404).json({ error: 'Line not found' });
+  const line = { ...list[i], steps: { ...(list[i].steps || {}) } };
+  const qty = Math.max(1, Math.floor(num(line.qty, 1)));
+  const by = staffName(req);
+  const now = new Date().toISOString();
+  if (req.body.source != null) {
+    if (!PRODUCTION_SOURCES[req.body.source]) return res.status(400).json({ error: 'Unknown source.' });
+    line.source = req.body.source;
+  }
+  const key = str(req.body.step, 30);
+  if (key) {
+    const defs = productionSteps();
+    if (!defs.some((d) => d.key === key)) return res.status(400).json({ error: 'Unknown step.' });
+    const cur = { ...(line.steps[key] || {}) };
+    if (req.body.done != null) cur.done = Math.max(0, Math.min(qty, Math.floor(num(req.body.done))));
+    if (req.body.skipped != null) cur.skipped = !!req.body.skipped;
+    cur.by = by; cur.at = now;
+    line.steps[key] = cur;
+    // The last enabled step feeds the line's Ready count used by dispatch.
+    const last = defs.filter((d) => d.enabled).sort((a, b) => a.ord - b.ord).at(-1);
+    if (last && last.key === key && req.body.done != null) { line.ready = cur.done; line.readyBy = by; line.readyAt = now; }
+  }
+  list[i] = line;
+  res.json(scheduleOut(update('showcases', sc.id, { shortlist: list })));
 });
 
 r.patch('/order/:id/deadline', (req, res) => {

@@ -14,7 +14,9 @@ import { optionalUser, requireManager, canSeeCosts, WORKSPACE_ROLES } from '../l
 import { emitRealtime } from '../lib/infra/realtime.js';
 import { runJsonBackup } from '../lib/infra/backup.js';
 import { productionOut } from './customers.js';
-import { LEAD_LOST_REASONS, CALL_OUTCOMES, ACTIVITY_KINDS, FOLLOW_UP_KINDS, followUpBucket, last10 } from '../lib/showkaseLogic.js';
+import { hydrateShowcase } from './showcases.js';
+import { LEAD_LOST_REASONS, CALL_OUTCOMES, ACTIVITY_KINDS, FOLLOW_UP_KINDS, followUpBucket, last10, LEAD_IMPORT_FIELDS, guessLeadColumns, leadRowProblem, parseSheetDate } from '../lib/showkaseLogic.js';
+import { readSheet } from '../lib/sheetRead.js';
 
 const ocrUpload = multer({
   storage: multer.memoryStorage(),
@@ -79,16 +81,18 @@ function confirmedOrdersList(user) {
 
 function buildReports() {
   const orders = col('orders');
-  const showcases = col('showcases');
+  const showcases = col('showcases').filter((s) => !s.cancelled);
   const approvedShowcases = showcases.filter((s) => s.quoteStatus === 'approved');
+  // Totals live on the hydrated showcase (quote maths), not on the stored row.
+  const quoteTotal = (s) => { try { return num(hydrateShowcase(s).quoteSummary?.total, 0); } catch { return 0; } };
   const leads = col('leads');
   const quotes = col('quotes');
   const pos = col('purchaseOrders');
   const payments = col('payments');
 
   const orderRev = orders.reduce((s, o) => s + num(o.total, 0), 0);
-  const showcaseRev = approvedShowcases.reduce((s, x) => s + num(x.quoteSummary?.total, 0), 0);
-  const pipelineVal = showcases.filter((s) => s.quoteStatus !== 'approved').reduce((s, x) => s + num(x.quoteSummary?.total, 0), 0)
+  const showcaseRev = approvedShowcases.reduce((s, x) => s + quoteTotal(x), 0);
+  const pipelineVal = showcases.filter((s) => s.quoteStatus !== 'approved').reduce((s, x) => s + quoteTotal(x), 0)
     + leads.filter((l) => l.stage !== 'lost').reduce((s, l) => s + num(l.value, 0), 0);
   const poSpend = pos.reduce((s, p) => s + num(p.amount, 0), 0);
   const collected = payments.filter((p) => p.status === 'paid').reduce((s, p) => s + num(p.amount, 0), 0)
@@ -510,6 +514,38 @@ r.post('/leads/:id/activity', (req, res) => {
   res.json(leadOut(update('leads', cur.id, patch)));
 });
 r.delete('/leads/:id', (req, res) => res.json({ ok: remove('leads', req.params.id) }));
+// Step 1 of an import: read an .xlsx / .csv and guess which column is which.
+r.post('/leads/import/read', (req, res) => {
+  ocrUpload.single('file')(req, res, (uploadErr) => {
+    if (uploadErr) return res.status(400).json({ error: uploadErr.message || 'File upload failed.' });
+    if (!req.file?.buffer) return res.status(400).json({ error: 'Choose an Excel (.xlsx) or CSV file.' });
+    let rows;
+    try { rows = readSheet(req.file.buffer, req.file.originalname || ''); } catch (e) { return res.status(400).json({ error: e.message || 'Could not read that file.' }); }
+    rows = rows.filter((r) => r.some((c) => String(c).trim()));
+    if (rows.length < 2) return res.status(400).json({ error: 'The sheet has no rows under the header.' });
+    const headers = rows[0].map((h, i) => String(h).trim() || `Column ${i + 1}`);
+    const body = rows.slice(1, 1001).map((r) => headers.map((_, i) => String(r[i] ?? '').trim()));
+    res.json({ headers, rows: body, total: rows.length - 1, fields: LEAD_IMPORT_FIELDS.map(({ key, label }) => ({ key, label })), mapping: guessLeadColumns(headers) });
+  });
+});
+
+// Step 2 (optional): check mapped rows before adding; each row's problem, duplicates included.
+r.post('/leads/import/check', (req, res) => {
+  const rows = Array.isArray(req.body?.leads) ? req.body.leads.slice(0, 1000) : [];
+  const known = new Set(col('leads').map((l) => last10(l.phone)).filter(Boolean));
+  const seen = new Set();
+  const problems = rows.map((row) => {
+    const p = leadRowProblem({ name: row.name || row.company, mobile: row.phone, email: row.email });
+    if (p) return p;
+    const d = last10(row.phone);
+    if (d && known.has(d)) return 'Already a lead with this mobile';
+    if (d && seen.has(d)) return 'Same mobile twice in this file';
+    if (d) seen.add(d);
+    return null;
+  });
+  res.json({ ok: problems.filter((p) => !p).length, problems });
+});
+
 r.post('/leads/import', (req, res) => {
   const rows = Array.isArray(req.body?.leads) ? req.body.leads : [];
   if (!rows.length) return res.status(400).json({ error: 'No rows to import.' });
@@ -517,7 +553,10 @@ r.post('/leads/import', (req, res) => {
   const digits = (p) => String(p || '').replace(/\D/g, '').slice(-10);
   const known = new Set(col('leads').map((l) => digits(l.phone)).filter(Boolean));
   let added = 0; let skipped = 0;
-  for (const row of rows) {
+  for (const raw of rows) {
+    const row = { ...raw };
+    if (row.nextFollowUp != null) row.nextFollowUp = parseSheetDate(row.nextFollowUp) || '';
+    if (row.value != null) row.value = Number(String(row.value).replace(/[^\d.]/g, '')) || 0;
     const f = leadFields({ source: 'import', ...row });
     if (!f.name && !f.company) { skipped += 1; continue; }
     const d = digits(f.phone);
@@ -731,6 +770,15 @@ r.put('/invoice-series', (req, res) => {
     nonGstBillNextNumber: s.nonGstBillNextNumber ?? 1,
     nextNonGstBillNumber: formatBillNo(s.nonGstBillPrefix || 'BILL-', s.nonGstBillNextNumber ?? 1),
   });
+});
+
+// A signed link to the printable invoice (Print / Save PDF), safe to send to the client.
+r.post('/payments/:id/print-link', async (req, res) => {
+  const inv = findById('payments', req.params.id);
+  if (!inv) return res.status(404).json({ error: 'Invoice not found' });
+  const { invoiceLinkToken } = await import('../lib/invoicePage.js');
+  const base = `${req.headers['x-forwarded-proto'] || req.protocol}://${req.headers['x-forwarded-host'] || req.get('host')}`;
+  res.json({ url: `${base}/invoice/${inv.id}?t=${invoiceLinkToken(inv.id)}` });
 });
 
 r.post('/payments', async (req, res, next) => {
@@ -1345,6 +1393,15 @@ r.patch('/gift-boxes/:id', (req, res) => {
   res.json(updated);
 });
 r.delete('/gift-boxes/:id', (req, res) => res.json({ ok: remove('giftBoxes', req.params.id) }));
+// Boxes clients built themselves from the public /gift/:id link (each also became a lead).
+r.get('/gift-builds', (_req, res) => res.json([...col('giftBuilds')].sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))));
+r.patch('/gift-builds/:id', (req, res) => {
+  const st = ['new', 'contacted', 'quoted', 'won', 'lost'].includes(req.body?.status) ? req.body.status : null;
+  if (!st) return res.status(400).json({ error: 'Unknown status.' });
+  const row = update('giftBuilds', req.params.id, { status: st });
+  if (!row) return res.status(404).json({ error: 'Build not found' });
+  res.json(row);
+});
 
 // ---- Search by Photo (visual hint & catalogue matching) ----
 r.post('/photo-search', optionalUser, (req, res) => {

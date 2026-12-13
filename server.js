@@ -25,6 +25,8 @@ import { requireStaff } from './lib/auth.js';
 import { createWaRouter, createWaWebhookRouter } from './routes/wa.js';
 import uploadRoutes, { UPLOAD_DIR } from './routes/uploads.js';
 import { renderShowcasePage } from './lib/showcasePage.js';
+import { renderInvoicePage } from './lib/invoicePage.js';
+import { renderGiftPage } from './lib/giftPage.js';
 import { createCatalogueRouter } from './lib/cataloguePage.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -74,6 +76,8 @@ if (fs.existsSync(SHARED_UPLOADS)) {
 app.get('/', (_req, res) => res.json({ service: 'Koncept Print App Backend', health: '/api/health' }));
 app.get('/showcase/:slug', renderShowcasePage);
 app.get('/board/:slug', renderShowcasePage);
+app.get('/invoice/:id', renderInvoicePage);
+app.get('/gift/:id', renderGiftPage);
 app.use(createCatalogueRouter());
 app.get('/api/health', async (_req, res) => {
   let dbOk = false;

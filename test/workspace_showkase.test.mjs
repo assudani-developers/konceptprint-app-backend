@@ -178,6 +178,19 @@ test('Showkase-style workspace features', { skip: SKIP_REASON }, async (t) => {
     assert.match(lost.notes, /Lost: Went with local vendor/);
     assert.equal(lost.nextFollowUp, '');
     assert.equal(lost.activities[0].kind, 'stage');
+    // Import: read a CSV, guess columns, check rows, then add.
+    const fd = new FormData();
+    fd.append('file', new Blob(['Contact,Mobile No,Firm,Next call\nAmit,9811100001,Acme,15/01/2027\nNo Phone,,,\nDup,9988776655,X,\n']), 'leads.csv');
+    const read = await (await fetch(`${BASE}/api/workspace/leads/import/read`, { method: 'POST', headers: { Authorization: `Bearer ${owner}` }, body: fd })).json();
+    assert.deepEqual([read.mapping.name, read.mapping.phone, read.mapping.company, read.mapping.nextFollowUp], [0, 1, 2, 3]);
+    const mapped = read.rows.map((r) => ({ name: r[0], phone: r[1], company: r[2], nextFollowUp: r[3] }));
+    const chk = (await call('POST', '/api/workspace/leads/import/check', { leads: mapped }, owner)).body;
+    assert.deepEqual(chk.problems, [null, 'Needs a mobile or an email', 'Already a lead with this mobile']);
+    const imp = (await call('POST', '/api/workspace/leads/import', { leads: [mapped[0]] }, owner)).body;
+    assert.equal(imp.added, 1);
+    const amit = (await call('GET', '/api/workspace', null, owner)).body.leads.find((l) => l.name === 'Amit');
+    assert.equal(String(amit.nextFollowUp).slice(0, 10), '2027-01-15');
+
     const meta = (await call('GET', '/api/workspace/leads/meta', null, owner)).body;
     assert.equal(meta.lostReasons.length, 7);
     const fu = (await call('GET', '/api/workspace/follow-ups?scope=everyone', null, owner)).body;
@@ -251,7 +264,8 @@ test('Showkase-style workspace features', { skip: SKIP_REASON }, async (t) => {
     assert.deepEqual(q.quoteSummary.taxes.map((x) => [x.label, x.amount]), [['IGST @ 12%', 3120], ['IGST @ 18%', 99.9]]);
     assert.equal(q.quoteSummary.roundOff, 0.1);
     assert.equal(q.quoteSummary.total, 29775);
-    q = (await call('PATCH', `/api/showcases/${sc.slug}`, { quoteStatus: 'approved', approvedBy: 'Rohit Kumar', poNumber: 'PO-77', approvalNote: 'Deliver to reception' })).body;
+    q = (await call('PATCH', `/api/showcases/${sc.slug}`, { quoteStatus: 'approved', approvedBy: 'Rohit Kumar', poNumber: 'PO-77', approvalNote: 'Deliver to reception', approvalFiles: [{ url: '/uploads/abc-po.pdf', name: 'PO.pdf' }, { url: 'https://evil.example/x.pdf', name: 'bad' }] })).body;
+    assert.deepEqual((q.approvalFiles || q.showcase?.approvalFiles || []).map((f) => f.name), ['PO.pdf']);
     assert.equal(q.approvalNote, 'Deliver to reception');
 
     const base = `/api/workspace/customers/order/${sc.id}`;
@@ -286,6 +300,13 @@ test('Showkase-style workspace features', { skip: SKIP_REASON }, async (t) => {
     assert.equal(b.balance, 0);
     assert.equal(b.invoices[0].payStatus, 'paid');
 
+    // Printable invoice: a signed link opens the page without a login; a bad token does not.
+    const link = (await call('POST', `/api/workspace/payments/${inv.invoice.id}/print-link`, null, owner)).body.url;
+    assert.match(link, /\/invoice\/.+\?t=/);
+    const page = await (await fetch(link.replace(/^https?:\/\/[^/]+/, BASE))).text();
+    assert.ok(page.includes(inv.invoice.invoiceNumber) && page.includes('CGST @ 6%') && page.includes('Print / Save PDF'));
+    assert.equal((await fetch(`${BASE}/invoice/${inv.invoice.id}?t=bad`)).status, 403);
+
     // Deleting a payment puts the balance back (the app's delete button).
     const extra = (await call('POST', `${base}/payments`, { amount: 100, mode: 'Cash' }, owner)).body;
     const extraId = extra.payments.find((x) => x.amount === 100).id;
@@ -300,9 +321,46 @@ test('Showkase-style workspace features', { skip: SKIP_REASON }, async (t) => {
     assert.ok(prod.lines[0].readyBy);
     let conf = (await call('GET', '/api/workspace/customers/orders/confirmed?tab=to_dispatch', null, owner)).body;
     assert.ok(conf.groups.some((g) => g.orders.some((o) => o.id === sc.id)));
+    // Production schedule: steps from settings, done counts per line, last step feeds Ready.
+    const steps = (await call('GET', '/api/workspace/customers/production/steps', null, owner)).body.steps;
+    assert.deepEqual(steps.map((s) => s.key), ['artwork', 'sourcing', 'branding', 'qc']);
+    await call('PATCH', `${base}/deadline`, { deadline: '2020-01-10' }, owner);
+    let sched = (await call('GET', '/api/workspace/customers/production/schedule', null, owner)).body;
+    let o = sched.orders.find((x) => x.id === sc.id);
+    assert.equal(o.bucket, 'late');
+    assert.ok(o.lateDays > 0);
+    assert.equal(o.lines[0].steps.length, 4);
+    let line = (await call('PATCH', `${base}/lines/0/steps`, { step: 'artwork', skipped: true, source: 'supplier' }, owner)).body.lines[0];
+    assert.equal(line.source, 'supplier');
+    assert.equal(line.current, 'sourcing');
+    line = (await call('PATCH', `${base}/lines/0/steps`, { step: 'qc', done: 40 }, owner)).body.lines[0];
+    assert.equal(line.ready, 40);
+    assert.equal((await call('PATCH', `${base}/lines/0/steps`, { step: 'nope', done: 1 }, owner)).status, 400);
+    await call('PATCH', `${base}/deadline`, { deadline: '' }, owner);
+
+    // Gift box builder: a client picks per slot from the public link; it becomes a build and a lead.
+    const gbProducts = (await call('GET', '/api/workspace/products', null, owner)).body.slice(0, 3);
+    const gb = (await call('POST', '/api/workspace/gift-boxes', { name: 'TEST Diwali box', minQty: 10, basePackaging: 100, slots: [
+      { label: 'Bottle', required: true, maxPick: 1, productIds: [gbProducts[0].id, gbProducts[1].id] },
+      { label: 'Extra', required: false, maxPick: 2, productIds: [gbProducts[2].id] },
+    ] }, owner)).body;
+    const gbPub = (await call("GET", `/api/showcases/gift-box/${gb.id}`)).body;
+    assert.equal(gbPub.slots[0].products.length, 2);
+    const badBuild = await call("POST", `/api/showcases/gift-box/${gb.id}/build`, { name: 'Asha', phone: '9000000003', qty: 5, picks: [] });
+    assert.equal(badBuild.status, 400);
+    assert.match(badBuild.body.error, /Minimum 10 boxes/);
+    const built = (await call('POST', `/api/showcases/gift-box/${gb.id}/build`, { name: 'Asha', phone: '9000000003', qty: 10, picks: [{ slot: 0, productIds: [gbProducts[0].id] }] })).body;
+    assert.equal(built.perBox, 100 + gbPub.slots[0].products[0].price);
+    const builds = (await call('GET', '/api/workspace/gift-builds', null, owner)).body;
+    assert.equal(builds[0].name, 'Asha');
+    assert.ok((await call('GET', '/api/workspace', null, owner)).body.leads.some((l) => l.giftBuildId === builds[0].id));
+    assert.equal((await fetch(`${BASE}/gift/${gb.id}`)).status, 200);
+
     // The Confirmed orders screen reads the same data from the workspace payload.
     const ws = (await call('GET', '/api/workspace', null, owner)).body;
     const row = ws.confirmedOrders.find((o) => o.showcaseId === sc.id);
+    // Home "Confirmed revenue" counts the approved quote total.
+    assert.ok(ws.reports.confirmedRevenue >= 29775, `revenue ${ws.reports.confirmedRevenue}`);
     assert.deepEqual([row.items[0].printing, row.items[0].readyQty, row.items[0].index, row.number, row.orderNumber], ['printed', 40, 0, 'PO-77', sc.number]);
     // Part dispatch, then "send everything left".
     await call('POST', '/api/workspace/dispatches', { clientName: 'Zeta Test', orderRef: `sc-${sc.id}`, items: [{ productId: p.id, name: p.name, qty: 40 }], status: 'shipped', weight: '18 kg', expectedBy: '2026-12-20' }, owner);
