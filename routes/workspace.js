@@ -1092,7 +1092,7 @@ r.patch('/dispatches/:id', (req, res) => {
     if (patch.status === 'cancelled' && dispatchStatus(cur.status) === 'delivered') return res.status(400).json({ error: 'A delivered dispatch can\'t be cancelled.' });
     if (patch.status === 'cancelled') patch.cancelledAt = new Date().toISOString();
   }
-  for (const [k, n] of [['awb', 60], ['courier', 60], ['trackingUrl', 300], ['notes', 400], ['contactName', 120], ['contactPhone', 30], ['address', 400], ['ewayBill', 30], ['reference', 80], ['weight', 30], ['expectedBy', 10]]) if (req.body[k] != null) patch[k] = str(req.body[k], n);
+  for (const [k, n] of [['awb', 60], ['courier', 60], ['trackingUrl', 300], ['notes', 400], ['contactName', 120], ['contactPhone', 30], ['address', 400], ['ewayBill', 30], ['reference', 80], ['weight', 30], ['expectedBy', 10], ['vehicleNumber', 20]]) if (req.body[k] != null) patch[k] = str(req.body[k], n);
   if (typeof req.body.showToClient === 'boolean') patch.showToClient = req.body.showToClient;
   if (req.body.vehicleNumber != null) patch.vehicleNumber = str(req.body.vehicleNumber, 30).toUpperCase();
   const updated = update('dispatches', cur.id, patch);
