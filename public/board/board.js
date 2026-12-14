@@ -129,8 +129,8 @@ function renderHead() {
   const pct = n ? rev / n : 0;
   const C = 2 * Math.PI * 18;
   const intro = !n ? ''
-    : locked() ? n + ' pieces curated by ' + esc(V.name) + '.'
-      : n + ' pieces curated by ' + esc(V.name) + '. Tap ♡ to shortlist and set quantities — ' + esc(V.contactName || 'we') + ' will see your picks instantly.';
+    : locked() ? n + (n === 1 ? ' piece' : ' pieces') + ' curated by ' + esc(V.name) + '.'
+      : n + (n === 1 ? ' piece' : ' pieces') + ' curated by ' + esc(V.name) + '. Tap ♡ to shortlist and set quantities — ' + esc(V.contactName || 'we') + ' will see your picks instantly.';
   $('head').innerHTML = '<div class="hero"><div><span class="chip">✦ Private selection</span><h1>' + esc(sc.title || ('Hand-picked for ' + (sc.company || sc.clientName || 'you'))) + '</h1><p class="lede">' + intro + '</p></div>'
     + (n ? '<div class="ring"><svg viewBox="0 0 44 44"><circle cx="22" cy="22" r="18" fill="none" stroke="#E7E4DE" stroke-width="5"/><circle cx="22" cy="22" r="18" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round" stroke-dasharray="' + C + '" stroke-dashoffset="' + (C * (1 - pct)) + '"/></svg><div><b>' + picked + ' shortlisted</b><span>' + rev + ' of ' + n + ' reviewed</span></div></div>' : '')
     + '</div>';

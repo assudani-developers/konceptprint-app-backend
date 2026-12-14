@@ -17,6 +17,11 @@ import { productionOut } from './customers.js';
 import { hydrateShowcase } from './showcases.js';
 import { LEAD_LOST_REASONS, CALL_OUTCOMES, ACTIVITY_KINDS, FOLLOW_UP_KINDS, followUpBucket, last10, LEAD_IMPORT_FIELDS, guessLeadColumns, leadRowProblem, parseSheetDate } from '../lib/showkaseLogic.js';
 import { readSheet } from '../lib/sheetRead.js';
+import { execFile } from 'child_process';
+import fs from 'fs';
+import os from 'os';
+import { UPLOAD_DIR } from './uploads.js';
+import { ocrImageBuffer } from '../lib/catalogueOcr.js';
 
 const ocrUpload = multer({
   storage: multer.memoryStorage(),
@@ -483,6 +488,7 @@ r.patch('/leads/:id', (req, res) => {
     patch.lastContactAt = new Date().toISOString();
   }
   if (f.stage === 'won' && !cur.wonAt) patch.wonAt = new Date().toISOString();
+  if (f.stage === 'lost' && !cur.lostAt) patch.lostAt = new Date().toISOString();
   res.json(leadOut(update('leads', cur.id, patch)));
 });
 // Done with today's call: logs it, clears or moves the follow-up.
@@ -585,6 +591,7 @@ r.get('/leads/overview', (_req, res) => {
   const dayEnd = new Date(now); dayEnd.setHours(23, 59, 59, 999);
   const dayStart = new Date(now); dayStart.setHours(0, 0, 0, 0);
   const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+  const d30 = new Date(now.getTime() - 30 * dayMs);
   const leads = col('leads').map(leadOut);
   const people = [...col('team').map((m) => ({ id: m.id, name: m.name, role: m.role })), { id: '', name: 'Not assigned', role: '' }];
   res.json(people.map((p) => {
@@ -599,6 +606,10 @@ r.get('/leads/overview', (_req, res) => {
       overdue: fu.filter((l) => new Date(l.nextFollowUp) < dayStart).length,
       wonThisMonth: mine.filter((l) => l.stage === 'won' && new Date(l.wonAt || l.updatedAt || 0) >= monthStart).length,
       doneToday: mine.reduce((a, l) => a + (l.followUpsDone || []).filter((x) => new Date(x.at) >= dayStart).length, 0),
+      newLeads: open.filter((l) => l.stage === 'new').length,
+      won30: mine.filter((l) => l.stage === 'won' && new Date(l.wonAt || l.updatedAt || 0) >= d30).length,
+      lost30: mine.filter((l) => l.stage === 'lost' && new Date(l.lostAt || l.updatedAt || 0) >= d30).length,
+      winPct: (() => { const w = mine.filter((l) => l.stage === 'won' && new Date(l.wonAt || l.updatedAt || 0) >= d30).length; const lo = mine.filter((l) => l.stage === 'lost' && new Date(l.lostAt || l.updatedAt || 0) >= d30).length; return w + lo ? Math.round((w / (w + lo)) * 100) : null; })(),
     };
   }).filter((p) => p.id || p.open));
 });
@@ -1107,6 +1118,17 @@ r.patch('/dispatches/:id', (req, res) => {
 
 // ---- Samples ----
 const SAMPLE_STATUS = ['out', 'back', 'lost', 'kept'];
+// Where a sample piece is right now, with a log of every move (who moved it, when, why).
+export const SAMPLE_WHERE = { office: 'In our office', with_staff: 'With our team member', in_transit: 'On the way (courier)', with_client: 'With the client', with_vendor: 'With a supplier / job worker', other: 'Somewhere else' };
+const sampleWhereDefault = (status) => (status === 'out' ? 'with_client' : status === 'back' ? 'office' : '');
+// Codes like SMP-0007-1, SMP-0007-2 when the team doesn't type its own.
+function nextSampleCodes(qty) {
+  const used = new Set(col('samples').flatMap((x) => x.pieceCodes || []));
+  let n = col('samples').length + 1;
+  while ([...used].some((c) => c.startsWith(`SMP-${String(n).padStart(4, '0')}-`))) n += 1;
+  const base = `SMP-${String(n).padStart(4, '0')}`;
+  return Array.from({ length: Math.min(50, Math.max(1, qty)) }, (_, i) => `${base}-${i + 1}`);
+}
 function sampleOut(x) {
   const status = SAMPLE_STATUS.includes(x.status) ? x.status : x.status === 'returned' ? 'back' : 'out';
   const due = x.returnDue ? new Date(x.returnDue) : null;
@@ -1114,9 +1136,17 @@ function sampleOut(x) {
   const endToday = new Date(startToday.getTime() + dayMs);
   const overdueDays = status === 'out' && due && due < startToday ? Math.floor((startToday - due) / dayMs) + 1 : 0;
   const ownerAfter = num(getSettings().sampleOverdueDays, 3);
-  return { ...x, status, overdueDays, dueToday: status === 'out' && !!due && due >= startToday && due < endToday, escalate: overdueDays > ownerAfter };
+  const where = x.where || sampleWhereDefault(status);
+  return { ...x, status, where, whereLabel: SAMPLE_WHERE[where] || '', moves: x.moves || [], overdueDays, dueToday: status === 'out' && !!due && due >= startToday && due < endToday, escalate: overdueDays > ownerAfter };
 }
 r.get('/samples', (_req, res) => res.json(col('samples').map(sampleOut)));
+// Scan or type a piece code: which sample it is, where it is and its history.
+r.get('/samples/by-code/:code', (req, res) => {
+  const want = str(req.params.code, 40).toLowerCase();
+  const hit = col('samples').find((x) => (x.pieceCodes || []).some((c) => String(c).toLowerCase() === want));
+  if (!hit) return res.status(404).json({ error: `No sample with code ${req.params.code}` });
+  res.json(sampleOut(hit));
+});
 r.post('/samples', (req, res) => {
   const clientName = str(req.body.clientName, 120);
   const productName = str(req.body.productName, 120);
@@ -1125,7 +1155,8 @@ r.post('/samples', (req, res) => {
   // Returnable comes back; Complimentary and Branded are theirs to keep (no pick-up reminder).
   const kind = ['returnable', 'complimentary', 'branded'].includes(req.body.kind) ? req.body.kind : 'returnable';
   const returnable = kind === 'returnable';
-  const codes = Array.isArray(req.body.pieceCodes) ? req.body.pieceCodes.map((x) => str(x, 40)).filter(Boolean).slice(0, 50) : [];
+  const typed = Array.isArray(req.body.pieceCodes) ? req.body.pieceCodes.map((x) => str(x, 40)).filter(Boolean).slice(0, 50) : [];
+  const codes = typed.length ? typed : req.body.autoCodes === false ? [] : nextSampleCodes(Math.floor(num(req.body.qty, 1)));
   const row = insert('samples', {
     clientName,
     company: str(req.body.company, 120),
@@ -1144,6 +1175,9 @@ r.post('/samples', (req, res) => {
     givenBy: staffName(req),
     givenById: staffId(req),
     notes: str(req.body.notes, 300),
+    where: 'with_client',
+    whereNote: str(req.body.company, 120) || clientName,
+    moves: [{ at: new Date().toISOString(), where: 'with_client', note: `Given to ${clientName}`, by: staffName(req) }],
   });
   logActivity('Sample given', productName, codes.join(' ') || `${row.qty} pcs`, clientName, staffName(req));
   res.json(sampleOut(row));
@@ -1157,6 +1191,14 @@ r.patch('/samples/:id', (req, res) => {
     if (patch.status !== 'out') patch.closedAt = new Date().toISOString();
   }
   if (req.body.notes != null) patch.notes = str(req.body.notes, 300);
+  if (req.body.move && typeof req.body.move === 'object') {
+    const where = str(req.body.move.where, 20);
+    if (!SAMPLE_WHERE[where]) return res.status(400).json({ error: 'Pick where the sample is now.' });
+    const note = str(req.body.move.note, 200);
+    patch.where = where;
+    patch.whereNote = note;
+    patch.moves = [{ at: new Date().toISOString(), where, note, by: staffName(req) }, ...(cur.moves || [])].slice(0, 40);
+  }
   if (req.body.collect && typeof req.body.collect === 'object') {
     if (cur.status !== 'out') return res.status(400).json({ error: 'This sample is already closed.' });
     const c = req.body.collect;
@@ -1177,7 +1219,14 @@ r.patch('/samples/:id', (req, res) => {
     patch.returnDue = isoOrEmpty(req.body.returnDue);
     if (cur.returnDue) patch.dateChanges = [{ from: cur.returnDue, to: patch.returnDue, reason, by: staffName(req), at: new Date().toISOString() }, ...(cur.dateChanges || [])].slice(0, 20);
   }
+  // Coming back means it is in the office again (unless the team just said otherwise).
+  if (patch.status === 'back' && cur.status !== 'back' && !patch.where) {
+    patch.where = 'office';
+    patch.whereNote = '';
+    patch.moves = [{ at: new Date().toISOString(), where: 'office', note: 'Came back', by: staffName(req) }, ...(cur.moves || [])].slice(0, 40);
+  }
   const updated = update('samples', cur.id, patch);
+  if (patch.moves && patch.where !== cur.where) logActivity('Sample moved', cur.productName, `${(cur.pieceCodes || []).join(' ')} → ${SAMPLE_WHERE[patch.where]}`, cur.clientName, staffName(req));
   if (patch.status && patch.status !== cur.status) logActivity(`Sample ${patch.status}`, cur.productName, (cur.pieceCodes || []).join(' '), cur.clientName, staffName(req));
   res.json(sampleOut(updated));
 });
@@ -1200,7 +1249,28 @@ r.post('/categories', (req, res) => {
   logActivity('Category created', name, slug);
   res.json({ ...row, itemCount: 0 });
 });
-r.delete('/categories/:id', (req, res) => res.json({ ok: remove('categories', req.params.id) }));
+r.patch('/categories/:id', (req, res) => {
+  const cur = findById('categories', req.params.id);
+  if (!cur) return res.status(404).json({ error: 'Category not found' });
+  const patch = {};
+  if (req.body.name != null) {
+    patch.name = str(req.body.name, 100);
+    if (!patch.name) return res.status(400).json({ error: 'Category name is required' });
+    if (col('categories').some((c) => c.id !== cur.id && c.name.toLowerCase() === patch.name.toLowerCase())) return res.status(409).json({ error: 'Another category has this name' });
+  }
+  if (req.body.blurb != null) patch.blurb = str(req.body.blurb, 200);
+  if (req.body.image != null) patch.image = str(req.body.image, 300);
+  if (req.body.active != null) patch.active = !!req.body.active;
+  if (req.body.order != null) patch.order = Math.max(0, Math.floor(num(req.body.order, cur.order || 0)));
+  const updated = update('categories', cur.id, patch);
+  logActivity('Category updated', updated.name, updated.slug, '', staffName(req));
+  res.json({ ...updated, itemCount: col('products').filter((p) => p.categoryId === cur.id).length });
+});
+r.delete('/categories/:id', (req, res) => {
+  const inUse = col('products').filter((p) => p.categoryId === req.params.id).length;
+  if (inUse && req.query.force !== '1') return res.status(409).json({ error: `${inUse} products are in this category. Move them first.` });
+  res.json({ ok: remove('categories', req.params.id) });
+});
 
 // ---- Products ----
 r.post('/products', optionalUser, (req, res) => {
@@ -1424,6 +1494,8 @@ r.post('/gift-boxes', (req, res) => {
     description: str(req.body.description, 500),
     active: req.body.active !== false,
     slots: Array.isArray(req.body.slots) ? req.body.slots : [],
+    budgetPerBox: Math.max(0, num(req.body.budgetPerBox, 0)),
+    maxItems: Math.max(0, Math.floor(num(req.body.maxItems, 0))),
   });
   logActivity('Gift box created', name, `MOQ ${row.minQty}`);
   res.json(row);
@@ -1433,6 +1505,11 @@ r.patch('/gift-boxes/:id', (req, res) => {
     ...(req.body.active != null ? { active: !!req.body.active } : {}),
     ...(req.body.name ? { name: str(req.body.name, 140) } : {}),
     ...(Array.isArray(req.body.slots) ? { slots: req.body.slots } : {}),
+    ...(req.body.budgetPerBox != null ? { budgetPerBox: Math.max(0, num(req.body.budgetPerBox, 0)) } : {}),
+    ...(req.body.maxItems != null ? { maxItems: Math.max(0, Math.floor(num(req.body.maxItems, 0))) } : {}),
+    ...(req.body.minQty != null ? { minQty: Math.max(1, Math.floor(num(req.body.minQty, 1))) } : {}),
+    ...(req.body.basePackaging != null ? { basePackaging: Math.max(0, num(req.body.basePackaging, 0)) } : {}),
+    ...(req.body.description != null ? { description: str(req.body.description, 500) } : {}),
   });
   if (!updated) return res.status(404).json({ error: 'Gift box not found' });
   res.json(updated);
@@ -1472,6 +1549,77 @@ r.post('/photo-search', optionalUser, (req, res) => {
       .map((x) => x.p);
   }
   res.json(products.slice(0, 12));
+});
+
+// Search by photo, for real: a Python helper (services/photo_match.py) compares the photo with every
+// product photo by shape, colour and detail, and reads any text on it (model numbers) with OCR.
+// If Python or Pillow is missing, only the OCR text is used to search.
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const PHOTO_SCRIPT = path.join(HERE, '..', 'services', 'photo_match.py');
+const PHOTO_CACHE = process.env.PHOTO_INDEX_FILE || path.join(HERE, '..', 'data', 'photo-index.json');
+const SHARED_UPLOADS_DIR = path.join(HERE, '..', '..', 'website-backend', 'uploads');
+const photoUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 8 * 1024 * 1024 } });
+export function localImagePath(src) {
+  const s = String(src || '');
+  if (/^https?:\/\//i.test(s)) return s;
+  const m = s.match(/^\/uploads\/([\w.\-/]+)$/);
+  if (!m || m[1].includes('..')) return '';
+  for (const dir of [UPLOAD_DIR, SHARED_UPLOADS_DIR]) {
+    const f = path.join(dir, m[1]);
+    if (f.startsWith(dir) && fs.existsSync(f)) return f;
+  }
+  return '';
+}
+function runPhotoMatch(queryFile, products) {
+  return new Promise((resolve) => {
+    const child = execFile(process.env.PYTHON_BIN || 'python3', [PHOTO_SCRIPT, queryFile, PHOTO_CACHE], { timeout: 120e3, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
+      if (err && !stdout) return resolve({ error: err.code === 'ENOENT' ? 'Python is not installed on the server' : 'Photo matcher failed' });
+      try { resolve(JSON.parse(stdout)); } catch { resolve({ error: 'Photo matcher failed' }); }
+    });
+    child.stdin.on('error', () => {});
+    child.stdin.end(JSON.stringify(products));
+  });
+}
+export const textScore = (text, p) => {
+  const words = [...new Set(String(text || '').toLowerCase().match(/[a-z0-9][a-z0-9-]{2,}/g) || [])].slice(0, 60);
+  if (!words.length) return 0;
+  const hay = `${p.name} ${p.model || ''} ${p.sku || ''} ${(p.tags || []).join(' ')} ${p.category?.name || ''}`.toLowerCase();
+  const hits = words.filter((w) => hay.includes(w)).length;
+  return Math.min(1, hits / 3);
+};
+r.post('/photo-search/image', optionalUser, (req, res) => {
+  photoUpload.single('file')(req, res, async (upErr) => {
+    if (upErr) return res.status(400).json({ error: upErr.code === 'LIMIT_FILE_SIZE' ? 'Photo is over 8 MB.' : 'Could not read the photo.' });
+    if (!req.file || !/^image\//.test(req.file.mimetype || '') && !/\.(jpe?g|png|webp|heic)$/i.test(req.file.originalname || '')) return res.status(400).json({ error: 'Choose a photo (JPG, PNG or WebP).' });
+    const categoryId = str(req.body?.categoryId ?? req.query.categoryId, 60);
+    const maxPrice = num(req.body?.maxPrice ?? req.query.maxPrice, 0);
+    let products = col('products').filter((p) => p.active !== false).map((p) => withMeta(p, req.user));
+    if (categoryId) products = products.filter((p) => p.categoryId === categoryId);
+    if (maxPrice > 0) products = products.filter((p) => num(p.lowestUnit, 0) <= maxPrice);
+    const ext = (path.extname(req.file.originalname || '').toLowerCase().match(/^\.(jpe?g|png|webp)$/) || ['.jpg'])[0];
+    const tmp = path.join(os.tmpdir(), `kp-photo-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${ext}`);
+    await fs.promises.writeFile(tmp, req.file.buffer);
+    try {
+      const list = products.flatMap((p) => (p.images || []).slice(0, 3).map((img) => ({ id: p.id, image: localImagePath(img) })).filter((x) => x.image));
+      const out = await runPhotoMatch(tmp, list);
+      let text = out.text || '';
+      if (out.error && !text) text = (await ocrImageBuffer(req.file.buffer, ext).catch(() => '')) || '';
+      const look = new Map((out.matches || []).map((m) => [m.id, num(m.score, 0)]));
+      const ranked = products.map((p) => {
+        const lookScore = look.get(p.id) || 0;
+        const words = textScore(text, p);
+        return { p, lookScore, words, score: (out.error ? 0 : 0.8 * lookScore) + (out.error ? 1 : 0.35) * words };
+      }).filter((x) => x.score > 0).sort((a, b) => b.score - a.score).slice(0, 12);
+      res.json({
+        method: out.error ? 'text' : 'photo',
+        note: out.error || '',
+        text: String(text).slice(0, 300),
+        results: ranked.map((x) => ({ ...x.p, matchPct: Math.round(Math.min(1, x.score) * 100), matchedBy: x.words >= 0.34 && x.lookScore < 0.5 ? 'text' : 'look' })),
+      });
+    } finally {
+      fs.promises.unlink(tmp).catch(() => {});
+    }
+  });
 });
 
 // ---- Suppliers ----
@@ -1847,6 +1995,7 @@ r.post('/stock-moves', async (req, res, next) => {
       ref: billNo || p.sku,
       customer: supplierName,
       note: str(req.body.note, 300),
+      ...(/^\/?(uploads|api\/uploads)\//.test(String(req.body.billUrl || '')) || /^https:\/\//.test(String(req.body.billUrl || '')) ? { billUrl: str(req.body.billUrl, 500) } : {}),
       reason,
       by: staffName(req),
       at: new Date().toISOString(),
@@ -1957,17 +2106,35 @@ function linkFields(b) {
   for (const k of ['categoryIds', 'tags', 'productIds']) if (Array.isArray(b[k])) out[k] = b[k].map((x) => str(x, 60)).filter(Boolean).slice(0, 200);
   if (b.active != null) out.active = !!b.active;
   if (b.showPrices != null) out.showPrices = !!b.showPrices;
+  if (b.showGst != null) out.showGst = !!b.showGst;
+  if (b.priceMode != null) out.priceMode = ['list', 'markup', 'discount'].includes(b.priceMode) ? b.priceMode : 'list';
+  if (b.pricePct != null) out.pricePct = Math.max(0, Math.min(out.priceMode === 'discount' || b.priceMode === 'discount' ? 90 : 300, num(b.pricePct, 0)));
+  for (const k of ['minPrice', 'maxPrice']) if (b[k] != null) out[k] = Math.max(0, num(b[k], 0));
   return out;
 }
 r.get('/catalogue-links', (_req, res) => res.json(col('catalogueLinks').map(linkOut)));
 r.post('/catalogue-links', (req, res) => {
   const f = linkFields(req.body || {});
   if (!f.name) return res.status(400).json({ error: 'Give the link a name, e.g. Diwali gifts.' });
+  if (f.maxPrice && f.minPrice > f.maxPrice) return res.status(400).json({ error: 'The lowest price is above the highest price.' });
   const base = slugify(f.name) || 'catalogue';
   const slug = col('catalogueLinks').some((l) => l.slug === base) ? `${base}-${Date.now().toString(36).slice(-4)}` : base;
   const row = insert('catalogueLinks', { categoryIds: [], tags: [], productIds: [], intro: '', showPrices: true, active: true, views: 0, enquiries: 0, ...f, slug });
   logActivity('Catalogue link created', row.name, row.slug, '', staffName(req));
   res.json(linkOut(row));
+});
+// One link for every category that has products and no link of its own yet.
+r.post('/catalogue-links/per-category', (req, res) => {
+  const made = [];
+  for (const c of col('categories')) {
+    if (!col('products').some((p) => p.categoryId === c.id && p.active !== false)) continue;
+    if (col('catalogueLinks').some((l) => (l.categoryIds || []).length === 1 && l.categoryIds[0] === c.id)) continue;
+    const base = slugify(c.name) || 'catalogue';
+    const slug = col('catalogueLinks').some((l) => l.slug === base) ? `${base}-${Date.now().toString(36).slice(-4)}` : base;
+    made.push(linkOut(insert('catalogueLinks', { name: c.name, intro: c.blurb || '', categoryIds: [c.id], tags: [], productIds: [], showPrices: true, showGst: true, priceMode: 'list', pricePct: 0, active: true, views: 0, enquiries: 0, slug })));
+  }
+  if (made.length) logActivity('Catalogue links made per category', `${made.length} links`, '', '', staffName(req));
+  res.json({ made: made.length, links: made });
 });
 r.patch('/catalogue-links/:id', (req, res) => {
   const updated = update('catalogueLinks', req.params.id, linkFields(req.body || {}));

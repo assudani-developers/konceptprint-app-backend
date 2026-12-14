@@ -35,6 +35,21 @@ const r = Router();
 r.use(optionalUser);
 const s = (v, n = 300) => (typeof v === 'string' ? v.trim().slice(0, n) : '');
 
+// Every mock-up a line had stays as a version: what it was, how the client answered, when it was replaced.
+export function keepMockupHistory(oldList = [], newList = []) {
+  const key = (l) => `${l.productId}|${l.lineLabel || ''}`;
+  const prev = new Map((oldList || []).map((l) => [key(l), l]));
+  return newList.map((l) => {
+    const o = prev.get(key(l));
+    if (!o) return l;
+    const history = Array.isArray(o.mockupHistory) ? o.mockupHistory : [];
+    if (o.mockupUrl && o.mockupUrl !== l.mockupUrl) {
+      return { ...l, mockupHistory: [{ url: o.mockupUrl, status: o.mockupStatus || 'pending', feedback: o.mockupFeedback || '', at: new Date().toISOString() }, ...history].slice(0, 10) };
+    }
+    return history.length ? { ...l, mockupHistory: history } : l;
+  });
+}
+
 export function hydrateShowcase(sc, user) {
   const allProducts = col('products').filter((p) => p.active);
   const byId = Object.fromEntries(allProducts.map((p) => [p.id, withMeta(p, user)]));
@@ -367,6 +382,7 @@ r.patch('/:slug', async (req, res) => {
     const changed = patch.shortlist.some((i) => i.mockupStatus === 'changes' || i.mockupStatus === 'approved');
     if (changed) patch.mockupUpdatedAt = new Date().toISOString();
   }
+  if (patch.shortlist) patch.shortlist = keepMockupHistory(sc.shortlist, patch.shortlist);
   const prevStatus = sc.quoteStatus; // update() changes the stored object in place
   const updated = update('showcases', sc.id, patch);
   if (patch.quoteStatus === 'approved' && prevStatus !== 'approved') {
@@ -453,7 +469,7 @@ r.post('/:slug/mockup', (req, res) => {
       });
     }
 
-    const updated = update('showcases', sc.id, { shortlist: currentList, mockupUpdatedAt: new Date().toISOString() });
+    const updated = update('showcases', sc.id, { shortlist: keepMockupHistory(sc.shortlist, currentList), mockupUpdatedAt: new Date().toISOString() });
     const existingCount = col('mockups').filter((m) => m.showcaseSlug === sc.slug && m.productId === productId).length;
     const mockupRow = insert('mockups', {
       title: `${prod.name} · ${clientActor} logo`,
@@ -490,6 +506,7 @@ function giftBoxPublic(box) {
   return {
     id: box.id, name: box.name, tag: box.tag || '', description: box.description || '', minQty: Math.max(1, Number(box.minQty) || 1),
     basePackaging: Number(box.basePackaging) || 0, photos: box.photos || [],
+    budgetPerBox: Math.max(0, Number(box.budgetPerBox) || 0), maxItems: Math.max(0, Math.floor(Number(box.maxItems) || 0)),
     slots: (box.slots || []).map((s, i) => ({
       index: i, label: s.label || `Item ${i + 1}`, required: s.required !== false, maxPick: Math.max(1, Number(s.maxPick) || 1),
       products: (s.productIds || []).map(giftProduct).filter(Boolean).map((p) => ({ id: p.id, name: p.name, image: (p.images || [])[0] || '', price: unitPrice(p, Math.max(1, Number(box.minQty) || 1)) })),

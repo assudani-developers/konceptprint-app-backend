@@ -450,6 +450,21 @@ test('Showkase-style workspace features', { skip: SKIP_REASON }, async (t) => {
       const back = (await call('GET', '/api/products')).body.find((p) => p.id === p1.id);
       assert.equal(back.readyNote, 'Ready in 6 days');
 
+      // Mock-up versions are kept when a new one replaces the old.
+      await call('PATCH', `/api/showcases/${b.slug}`, { shortlist: [{ productId: p0.id, qty: 10, mockupUrl: '/uploads/v1.png', mockupStatus: 'changes', mockupFeedback: 'Logo bigger' }] }, owner);
+      x = (await call('PATCH', `/api/showcases/${b.slug}`, { shortlist: [{ productId: p0.id, qty: 10, mockupUrl: '/uploads/v2.png' }] }, owner)).body;
+      assert.equal(x.shortlist[0].mockupHistory[0].url, '/uploads/v1.png');
+      assert.equal(x.shortlist[0].mockupHistory[0].feedback, 'Logo bigger');
+
+      // Preview as client does not count a view.
+      const before = (await call('GET', `/api/showcases/${b.slug}`, null, owner)).body.views || 0;
+      await fetch(`${BASE}/board/${b.slug}?preview=1`);
+      assert.equal((await call('GET', `/api/showcases/${b.slug}`, null, owner)).body.views || 0, before);
+
+      // Team overview: won / lost in 30 days and win %.
+      const ov = (await call('GET', '/api/workspace/leads/overview', null, owner)).body;
+      assert.ok(ov.every((r) => 'won30' in r && 'lost30' in r && 'winPct' in r));
+
       // Daily WhatsApp summary.
       await call('PUT', '/api/workspace/settings', { dailySummary: true, dailySummaryTo: '+91 90000 00009' }, owner);
       const sum = (await call('GET', '/api/workspace/daily-summary', null, owner)).body;
@@ -561,5 +576,78 @@ test('Showkase-style workspace features', { skip: SKIP_REASON }, async (t) => {
     const webReq = await call('POST', '/api/auth/account-deletion-request', { identifier: 'delete-me@example.com', reason: 'Testing Play Store web deletion' });
     assert.equal(webReq.status, 200);
     assert.equal(webReq.body.ok, true);
+  });
+
+  await t.test('catalogue links: markup / discount, price range, per category, enquiry keeps link price', async () => {
+    const full = (await call('GET', '/api/catalogue/full')).body;
+    const priced = full.products.filter((p) => p.price > 0);
+    assert.ok(priced.length >= 2);
+    const a = priced[0];
+    assert.ok(Array.isArray(a.slabs) && a.slabs.length >= 1, 'slabs on the link');
+    assert.ok(a.gstRate >= 0, 'GST % on the link');
+    const up = (await call('POST', '/api/workspace/catalogue-links', { name: `Markup ${runId}`, productIds: [a.id], priceMode: 'markup', pricePct: 10 }, owner)).body;
+    const upData = (await call('GET', `/api/catalogue/${up.slug}`)).body;
+    assert.equal(upData.products.length, 1);
+    assert.equal(upData.products[0].price, Math.round(a.price * 1.1 * 100) / 100);
+    const down = (await call('POST', '/api/workspace/catalogue-links', { name: `Less ${runId}`, productIds: [a.id], priceMode: 'discount', pricePct: 20 }, owner)).body;
+    assert.equal((await call('GET', `/api/catalogue/${down.slug}`)).body.products[0].price, Math.round(a.price * 0.8 * 100) / 100);
+    // Range: only products whose bulk price is within it.
+    const cheap = Math.min(...priced.map((p) => p.price));
+    const ranged = (await call('POST', '/api/workspace/catalogue-links', { name: `Range ${runId}`, maxPrice: cheap }, owner)).body;
+    const rangedData = (await call('GET', `/api/catalogue/${ranged.slug}`)).body;
+    assert.ok(rangedData.products.length >= 1);
+    assert.ok(rangedData.products.every((p) => p.price <= cheap));
+    assert.equal((await call('POST', '/api/workspace/catalogue-links', { name: `Bad ${runId}`, minPrice: 500, maxPrice: 100 }, owner)).status, 400);
+    // One link per category, and a second run makes none.
+    const per = (await call('POST', '/api/workspace/catalogue-links/per-category', {}, owner)).body;
+    assert.ok(per.made >= 1);
+    assert.equal((await call('POST', '/api/workspace/catalogue-links/per-category', {}, owner)).body.made, 0);
+    // The enquiry's showcase carries the marked-up price.
+    const enq = await call('POST', `/api/catalogue/${up.slug}/enquiry`, { name: 'Link Client', phone: '9811122233', items: [{ productId: a.id, qty: a.minQty }] });
+    assert.equal(enq.status, 200);
+    const list = (await call('GET', '/api/showcases', null, owner)).body;
+    const sc = (Array.isArray(list) ? list : list.showcases || []).find((x) => x.number === enq.body.reference);
+    assert.ok(sc, 'enquiry showcase');
+    assert.ok(Number(sc.customPrices?.[a.id]) > 0);
+    const page = await fetch(`${BASE}/c/${up.slug}`);
+    assert.match(await page.text(), /const D=\{/);
+  });
+
+  await t.test('gift box budget and item limit; samples where-is-it trail; category edit', async () => {
+    const prods = (await call('GET', '/api/catalogue/full')).body.products.filter((p) => p.price > 0).slice(0, 3);
+    const box = (await call('POST', '/api/workspace/gift-boxes', { name: `Budget box ${runId}`, minQty: 1, basePackaging: 0, budgetPerBox: Math.min(...prods.map((p) => p.startingAt)) + 1, maxItems: 1,
+      slots: [{ label: 'Pick', required: true, maxPick: 3, productIds: prods.map((p) => p.id) }] }, owner)).body;
+    const pub = (await call('GET', `/api/showcases/gift-box/${box.id}`)).body;
+    assert.equal(pub.maxItems, 1);
+    assert.ok(pub.budgetPerBox > 0);
+    const two = await call('POST', `/api/showcases/gift-box/${box.id}/build`, { name: 'Box Client', phone: '9811100000', qty: 1, picks: [{ slot: 0, productIds: prods.slice(0, 2).map((p) => p.id) }] });
+    assert.equal(two.status, 400);
+    assert.ok(two.body.problems.some((x) => /Only 1 items|over the/.test(x)));
+    const cheapest = [...prods].sort((x, y) => x.startingAt - y.startingAt)[0];
+    const one = await call('POST', `/api/showcases/gift-box/${box.id}/build`, { name: 'Box Client', phone: '9811100000', qty: 1, picks: [{ slot: 0, productIds: [cheapest.id] }] });
+    assert.equal(one.status, 200, JSON.stringify(one.body));
+    const patched = (await call('PATCH', `/api/workspace/gift-boxes/${box.id}`, { budgetPerBox: 0, maxItems: 0 }, owner)).body;
+    assert.equal(patched.budgetPerBox, 0);
+
+    const sm = (await call('POST', '/api/workspace/samples', { clientName: 'Trail Client', productName: 'Steel bottle', qty: 2 }, owner)).body;
+    assert.equal(sm.pieceCodes.length, 2);
+    assert.match(sm.pieceCodes[0], /^SMP-\d{4}-1$/);
+    assert.equal(sm.where, 'with_client');
+    const moved = (await call('PATCH', `/api/workspace/samples/${sm.id}`, { move: { where: 'in_transit', note: 'Delhivery 12345' } }, owner)).body;
+    assert.equal(moved.where, 'in_transit');
+    assert.equal(moved.moves.length, 2);
+    assert.equal((await call('PATCH', `/api/workspace/samples/${sm.id}`, { move: { where: 'moon' } }, owner)).status, 400);
+    const byCode = (await call('GET', `/api/workspace/samples/by-code/${sm.pieceCodes[1].toLowerCase()}`, null, owner)).body;
+    assert.equal(byCode.id, sm.id);
+    const back = (await call('PATCH', `/api/workspace/samples/${sm.id}`, { status: 'back' }, owner)).body;
+    assert.equal(back.where, 'office');
+
+    const cat = (await call('POST', '/api/workspace/categories', { name: `Cat ${runId}` }, owner)).body;
+    const renamed = (await call('PATCH', `/api/workspace/categories/${cat.id}`, { name: `Renamed ${runId}`, blurb: 'Hello' }, owner)).body;
+    assert.equal(renamed.name, `Renamed ${runId}`);
+    const used = prods[0];
+    const anyCat = (await call('GET', '/api/catalogue/full')).body.products.find((p) => p.id === used.id);
+    assert.ok(anyCat);
+    assert.equal((await call('DELETE', `/api/workspace/categories/${cat.id}`, null, owner)).status, 200);
   });
 });
