@@ -245,6 +245,7 @@ function card(p) {
     + '<button class="nm" onclick="openProduct(\'' + p.id + '\')">' + esc(p.name) + '</button>'
     + '<div class="pr num"><b>' + money(pi.unit) + '</b>' + (pi.was ? '<s>' + money(pi.was) + '</s>' : '') + (pi.label ? '<span class="lab">' + pi.label + '</span>' : '') + '</div>'
     + '<div class="moq">MOQ ' + (p.minQty || 1) + (pi.from && pi.from < pi.unit ? ' · from ' + money(pi.from) + ' in bulk' : '') + '</div>'
+    + (p.readyNote ? '<div class="moq">' + esc(p.readyNote) + '</div>' : '')
     + '<div class="acts">' + actions(p) + '</div></div></article>';
 }
 const PAGE = 24; let shown = PAGE;

@@ -5,7 +5,7 @@ import path from 'path';
 import { col, findById, insert, update, remove, slugify, code, getSettings } from '../lib/db.js';
 import { optionalUser, requireStaff, readTokenFromReq, staffForToken } from '../lib/auth.js';
 import { isTokenRevoked } from '../lib/infra/redisClient.js';
-import { withMeta } from './catalog.js';
+import { withMeta, isHiddenWhenOut } from './catalog.js';
 import { UPLOAD_DIR } from './uploads.js';
 import { unitPrice, round2 } from '../lib/pricing.js';
 import { quoteTotals, gstMode, quoteExpired, amountInWords, DEFAULT_QUOTE_TERMS, last10, giftBuild } from '../lib/showkaseLogic.js';
@@ -38,9 +38,12 @@ const s = (v, n = 300) => (typeof v === 'string' ? v.trim().slice(0, n) : '');
 export function hydrateShowcase(sc, user) {
   const allProducts = col('products').filter((p) => p.active);
   const byId = Object.fromEntries(allProducts.map((p) => [p.id, withMeta(p, user)]));
+  const picked = new Set((sc.shortlist || []).map((i) => i.productId));
   const products = (sc.productIds || [])
     .map((id) => byId[id])
     .filter(Boolean)
+    // Out of stock and set to "hide": the client stops seeing it unless it's already on their list.
+    .filter((p) => user || picked.has(p.id) || !isHiddenWhenOut(p))
     .map((p) => {
       const customPrice = sc.customPrices?.[p.id];
       return customPrice != null ? { ...p, customUnit: Number(customPrice) } : p;
@@ -57,7 +60,8 @@ export function hydrateShowcase(sc, user) {
       qty,
       unit,
       total: round2(unit * qty),
-      productName: prod.name,
+      productName: item.lineLabel ? `${prod.name} — ${item.lineLabel}` : prod.name,
+      baseProductName: prod.name,
       productImage: prod.images?.[0] || '',
       unitLabel: prod.unitLabel || 'pcs',
       minQty: prod.minQty || 1,
@@ -355,6 +359,8 @@ r.patch('/:slug', async (req, res) => {
       mockupFeedback: s(i.mockupFeedback, 300),
       mockupPlacement: i.mockupPlacement && typeof i.mockupPlacement === 'object' ? i.mockupPlacement : null,
       mockupNotNeeded: i.mockupNotNeeded === true,
+      // Same product again as its own line (another colour, logo or branding), told apart by a label.
+      ...(s(i.lineLabel, 60) ? { lineLabel: s(i.lineLabel, 60) } : {}),
       ...(i.mockupApprovedVia ? { mockupApprovedVia: s(i.mockupApprovedVia, 20), mockupApprovedBy: s(i.mockupApprovedBy, 120) } : {}),
       clientUnit: i.clientUnit != null && Number.isFinite(Number(i.clientUnit)) ? Number(i.clientUnit) : undefined,
     })).filter((i) => i.productId);

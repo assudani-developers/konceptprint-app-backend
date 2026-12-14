@@ -431,6 +431,30 @@ test('Showkase-style workspace features', { skip: SKIP_REASON }, async (t) => {
       assert.equal((await call('PATCH', `/api/showcases/${b.slug}`, { shortlist: [{ productId: p0.id, qty: 1 }] })).status, 410);
       x = (await call('PATCH', `/api/showcases/${b.slug}`, { linkClosed: false }, owner)).body;
       assert.equal(x.linkClosed, false);
+
+      // Same product again as its own labelled line.
+      x = (await call('PATCH', `/api/showcases/${b.slug}`, { shortlist: [{ productId: p0.id, qty: 10 }, { productId: p0.id, qty: 20, lineLabel: 'Black · back logo' }] }, owner)).body;
+      assert.equal(x.shortlist.length, 2);
+      assert.equal(x.shortlist[1].lineLabel, 'Black · back logo');
+      assert.match(x.shortlist[1].productName, /— Black · back logo$/);
+      assert.equal(x.shortlist[0].productName, p0.name);
+
+      // When out of stock: hide from clients (unless already picked), or "Ready in N days".
+      const p1 = prods[1];
+      await call('PATCH', `/api/workspace/products/${p1.id}`, { gstStock: 0, nonGstStock: 0, whenOut: 'hide' }, owner);
+      const anonList = (await call('GET', '/api/products')).body;
+      assert.ok(!anonList.some((p) => p.id === p1.id));
+      const clientView = (await call('GET', `/api/showcases/${b.slug}`)).body;
+      assert.ok(!clientView.products.some((p) => p.id === p1.id));
+      await call('PATCH', `/api/workspace/products/${p1.id}`, { whenOut: 'ready', readyInDays: 6 }, owner);
+      const back = (await call('GET', '/api/products')).body.find((p) => p.id === p1.id);
+      assert.equal(back.readyNote, 'Ready in 6 days');
+
+      // Daily WhatsApp summary.
+      await call('PUT', '/api/workspace/settings', { dailySummary: true, dailySummaryTo: '+91 90000 00009' }, owner);
+      const sum = (await call('GET', '/api/workspace/daily-summary', null, owner)).body;
+      assert.equal(sum.enabled, true); assert.equal(sum.to, '+919000000009');
+      assert.match(sum.text, /Yesterday:/); assert.match(sum.text, /Needs you today:/);
     }
 
     // Gift box builder: a client picks per slot from the public link; it becomes a build and a lead.

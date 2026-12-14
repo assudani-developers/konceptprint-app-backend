@@ -205,6 +205,9 @@ export function productExtras(b = {}, { canSeeCosts: managers = true } = {}) {
   if (b.gstRate != null) out.gstRate = b.gstRate === '' ? null : Math.max(0, Math.min(40, num(b.gstRate, 0)));
   for (const k of ['piecesPerCarton', 'samplePieces', 'openingStock']) if (b[k] != null) out[k] = Math.max(0, Math.floor(num(b[k], 0)));
   for (const k of ['publicCatalogue', 'packagingDone']) if (b[k] != null) out[k] = !!b[k];
+  // Showkase "When out of stock": keep showing, hide from clients, or show "Ready in N days".
+  if (b.whenOut != null) out.whenOut = ['show', 'hide', 'ready'].includes(b.whenOut) ? b.whenOut : 'show';
+  if (b.readyInDays != null) out.readyInDays = Math.max(0, Math.min(365, Math.floor(num(b.readyInDays, 0))));
   if (Array.isArray(b.sampleCodes)) out.sampleCodes = b.sampleCodes.map((x) => str(x, 40)).filter(Boolean).slice(0, 60);
   if (managers) {
     if (b.supplierId != null) out.supplierId = str(b.supplierId, 60);
@@ -275,6 +278,8 @@ function settingsPayload(s) {
     productionTracking: !!s.productionTracking,
     samplePickupDays: s.samplePickupDays ?? 15,
     sampleOverdueDays: s.sampleOverdueDays ?? 3,
+    dailySummary: !!s.dailySummary,
+    dailySummaryTo: s.dailySummaryTo || '',
     combineVariantsForSlabs: s.combineVariantsForSlabs !== false,
     variantOptions: Array.isArray(s.variantOptions) ? s.variantOptions : [],
     brandingMethods: Array.isArray(s.brandingMethods) ? s.brandingMethods : [],
@@ -1742,10 +1747,11 @@ r.put('/settings', ownerOrAdmin, (req, res) => {
   if (req.body.smtpPass != null && !String(req.body.smtpPass).includes('••••')) {
     patch.smtpPass = str(req.body.smtpPass, 200);
   }
+  if (req.body.dailySummaryTo != null) patch.dailySummaryTo = str(req.body.dailySummaryTo, 20).replace(/[^\d+]/g, '');
   if (patch.workspaceInitials) patch.workspaceInitials = patch.workspaceInitials.toUpperCase().slice(0, 4);
   if (patch.gstin) patch.gstin = patch.gstin.toUpperCase();
 
-  for (const k of ['retailEnabled', 'cgstSgst', 'roundOff', 'trackStock', 'productionTracking', 'combineVariantsForSlabs', 'watermarkPhotos', 'clientMockups', 'designersSeeContact', 'requireTwoFactor']) {
+  for (const k of ['retailEnabled', 'cgstSgst', 'roundOff', 'trackStock', 'productionTracking', 'combineVariantsForSlabs', 'watermarkPhotos', 'clientMockups', 'designersSeeContact', 'requireTwoFactor', 'dailySummary']) {
     if (typeof req.body[k] === 'boolean') patch[k] = req.body[k];
   }
   for (const k of ['businessDiscount', 'resellerDiscount', 'gstRate', 'quoteValidityDays', 'samplePickupDays', 'sampleOverdueDays', 'paymentDueDays', 'gstBillNextNumber', 'nonGstBillNextNumber', 'smtpPort']) {
@@ -2140,6 +2146,52 @@ r.get('/stock', (req, res) => {
     rows,
     moves: [...col('stockMoves')].sort((a, b) => String(b.at || '').localeCompare(String(a.at || ''))).slice(0, 200),
   });
+});
+
+// Showkase "Daily WhatsApp summary": yesterday's movement and what needs a person today, as one message.
+export function dailySummaryText(now = new Date()) {
+  const s = getSettings();
+  const day0 = new Date(now); day0.setHours(0, 0, 0, 0);
+  const since = new Date(day0.getTime() - dayMs).toISOString();
+  const inr = (v) => '₹' + Math.round(num(v, 0)).toLocaleString('en-IN');
+  const scs = col('showcases');
+  const confirmed = scs.filter((x) => x.quoteStatus === 'approved' && String(x.approvedAt || x.updatedAt || '') >= since);
+  const newLeads = col('leads').filter((l) => String(l.createdAt || '') >= since);
+  const inv = col('payments').map(invoiceOut);
+  const received = inv.flatMap((i) => i.receipts).filter((x) => String(x.at || '') >= since).reduce((a, x) => a + num(x.amount, 0), 0);
+  const overdue = inv.filter((i) => i.overdue);
+  const samplesLate = col('samples').map(sampleOut).filter((x) => x.overdueDays > 0);
+  const followUps = col('leads').filter((l) => !['won', 'lost'].includes(l.stage) && l.nextFollowUp && new Date(l.nextFollowUp) < new Date(day0.getTime() + dayMs));
+  const shortlists = scs.filter((x) => x.shortlistSubmittedAt && (!x.quoteStatus || x.quoteStatus === 'draft'));
+  const changes = scs.filter((x) => x.quoteStatus === 'changes_requested' || (x.shortlist || []).some((l) => l.mockupStatus === 'changes'));
+  const outStock = col('products').filter((p) => p.active !== false && p.trackStock && num(p.stock, 0) <= 0);
+  const poLate = col('purchaseOrders').map(poOut).filter((po) => !['received', 'closed', 'cancelled'].includes(po.status) && po.deliverBy && new Date(po.deliverBy) < day0);
+  const jwLate = col('jobWork').map(jobOut).filter((j) => j.status === 'open' && j.lateDays > 0);
+  const lines = [
+    `*${s.workspaceName || s.storeName || 'Your workspace'} — ${day0.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' })}*`,
+    '',
+    'Yesterday:',
+    `• ${confirmed.length} order${confirmed.length === 1 ? '' : 's'} confirmed${confirmed.length ? ` (${confirmed.map((x) => x.company || x.clientName).slice(0, 3).join(', ')})` : ''}`,
+    `• ${newLeads.length} new enquir${newLeads.length === 1 ? 'y' : 'ies'}`,
+    `• ${inr(received)} received`,
+    '',
+    'Needs you today:',
+  ];
+  const todo = [
+    shortlists.length && `• ${shortlists.length} shortlist${shortlists.length === 1 ? '' : 's'} waiting for a quote`,
+    changes.length && `• ${changes.length} client${changes.length === 1 ? '' : 's'} asked for changes`,
+    followUps.length && `• ${followUps.length} follow-up${followUps.length === 1 ? '' : 's'} due`,
+    overdue.length && `• ${overdue.length} invoice${overdue.length === 1 ? '' : 's'} overdue — ${inr(overdue.reduce((a, i) => a + i.balance, 0))}`,
+    samplesLate.length && `• ${samplesLate.length} sample${samplesLate.length === 1 ? '' : 's'} past pickup date`,
+    outStock.length && `• ${outStock.length} product${outStock.length === 1 ? '' : 's'} out of stock`,
+    poLate.length && `• ${poLate.length} purchase order${poLate.length === 1 ? '' : 's'} late`,
+    jwLate.length && `• ${jwLate.length} job-work challan${jwLate.length === 1 ? '' : 's'} late`,
+  ].filter(Boolean);
+  return [...lines, ...(todo.length ? todo : ['• Nothing — all clear 🎉'])].join('\n');
+}
+r.get('/daily-summary', (req, res) => {
+  const s = getSettings();
+  res.json({ text: dailySummaryText(), to: s.dailySummaryTo || s.whatsapp || '', enabled: !!s.dailySummary });
 });
 
 export default r;

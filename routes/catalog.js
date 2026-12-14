@@ -14,6 +14,10 @@ export function ratingFor(productId) {
   return { rating: rs.length ? Math.round((rs.reduce((a, x) => a + x.rating, 0) / rs.length) * 10) / 10 : 0, reviews: rs.length };
 }
 
+// Out of stock and set to "hide from clients" — or how many days until it's ready.
+export const outOfStock = (p) => p.trackStock === true && Math.floor(Number(p.stock) || 0) <= 0;
+export const isHiddenWhenOut = (p) => p.whenOut === 'hide' && outOfStock(p);
+export const readyNote = (p) => (outOfStock(p) && p.whenOut === 'ready' && Number(p.readyInDays) > 0 ? `Ready in ${Math.floor(Number(p.readyInDays))} days` : '');
 export const withMeta = (p, user) => {
   const settings = getSettings();
   const view = priceView(p, user, settings);
@@ -28,6 +32,7 @@ export const withMeta = (p, user) => {
   const cat = col('categories').find((c) => c.id === p.categoryId);
   return {
     ...pub,
+    readyNote: readyNote(p),
     ...ratingFor(p.id),
     category: cat ? { id: cat.id, slug: cat.slug, name: cat.name } : null,
     startingAt: unitPrice(priced, sorted[0]?.min || 1),
@@ -70,7 +75,7 @@ r.get('/products', async (req, res) => {
     if (cached) return res.json(cached);
   }
   const { category, q, featured, corporate, sort, ids } = req.query;
-  let list = col('products').filter((p) => p.active);
+  let list = col('products').filter((p) => p.active && (req.user ? true : !isHiddenWhenOut(p)));
   if (category) {
     const cat = col('categories').find((c) => c.slug === category || c.id === category);
     list = list.filter((p) => p.categoryId === cat?.id);
