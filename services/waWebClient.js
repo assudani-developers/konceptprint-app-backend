@@ -43,12 +43,33 @@ class WaWebManager {
       hasChrome: Boolean(detectChromeExecutable()),
       updatedAt: new Date().toISOString(),
     };
+    this.events = [];
     this._onStatus = null;
     this._onInbound = null;
+    this._onEvent = null;
   }
 
   getStatus() {
-    return { ...this.state, hasChrome: Boolean(detectChromeExecutable()) };
+    return {
+      ...this.state,
+      hasChrome: Boolean(detectChromeExecutable()),
+      recentEvents: this.events.slice(0, 30),
+    };
+  }
+
+  _recordEvent(kind, title, detail = '', extra = {}) {
+    const entry = {
+      id: `wev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      kind,
+      title,
+      detail,
+      at: new Date().toISOString(),
+      ...extra,
+    };
+    this.events.unshift(entry);
+    if (this.events.length > 60) this.events.length = 60;
+    this._onEvent?.(entry);
+    return entry;
   }
 
   _setState(patch) {
@@ -56,9 +77,10 @@ class WaWebManager {
     this._onStatus?.(this.getStatus());
   }
 
-  async connect({ onStatus, onInbound } = {}) {
+  async connect({ onStatus, onInbound, onEvent } = {}) {
     if (onStatus) this._onStatus = onStatus;
     if (onInbound) this._onInbound = onInbound;
+    if (onEvent) this._onEvent = onEvent;
 
     if (this.client && ['initializing', 'qr_ready', 'authenticated', 'connected'].includes(this.state.status)) {
       return this.getStatus();
@@ -66,6 +88,7 @@ class WaWebManager {
 
     const executablePath = detectChromeExecutable();
     this._setState({ status: 'initializing', qrDataUrl: null, error: null });
+    this._recordEvent('browser_starting', 'WhatsApp Web browser starting', executablePath ? 'Headless Chrome launching for QR link' : 'Starting bundled browser', { status: 'initializing' });
 
     const client = new Client({
       authStrategy: new LocalAuth({ clientId: 'koncept-app', dataPath: AUTH_DIR }),
@@ -81,13 +104,16 @@ class WaWebManager {
       try {
         const qrDataUrl = await QRCode.toDataURL(qr, { width: 320, margin: 2 });
         this._setState({ status: 'qr_ready', qrDataUrl, error: null });
+        this._recordEvent('qr_generated', 'QR code ready to scan', 'Scan from WhatsApp -> Linked Devices on your phone', { status: 'qr_ready' });
       } catch (err) {
         this._setState({ status: 'error', error: err.message });
+        this._recordEvent('session_error', 'Failed to generate QR code', err.message, { status: 'error' });
       }
     });
 
     client.on('authenticated', () => {
       this._setState({ status: 'authenticated', qrDataUrl: null, error: null });
+      this._recordEvent('authenticated', 'QR scanned, syncing WhatsApp chats', 'Phone linked with WhatsApp Web browser', { status: 'authenticated' });
     });
 
     client.on('ready', () => {
@@ -99,15 +125,18 @@ class WaWebManager {
         pushname: info.pushname || 'WhatsApp Web',
         error: null,
       });
+      this._recordEvent('session_ready', 'WhatsApp Web connected', `${info.pushname || 'Studio'} (+${info.wid?.user || ''})`, { status: 'connected', phone: info.wid?.user || '' });
     });
 
     client.on('auth_failure', (msg) => {
       this._setState({ status: 'error', qrDataUrl: null, error: String(msg || 'Authentication failed') });
+      this._recordEvent('session_error', 'WhatsApp Web auth failed', String(msg || 'Authentication failed'), { status: 'error' });
     });
 
     client.on('disconnected', (reason) => {
       this.client = null;
       this._setState({ status: 'disconnected', qrDataUrl: null, phone: '', pushname: '', error: String(reason || '') || null });
+      this._recordEvent('session_disconnected', 'WhatsApp Web disconnected', String(reason || 'Session closed'), { status: 'disconnected' });
     });
 
     client.on('message', async (msg) => {
@@ -123,7 +152,9 @@ class WaWebManager {
 
     client.initialize().catch((err) => {
       this.client = null;
-      this._setState({ status: 'error', qrDataUrl: null, error: err?.message || 'Could not launch WhatsApp Web browser' });
+      const errMsg = err?.message || 'Could not launch WhatsApp Web browser';
+      this._setState({ status: 'error', qrDataUrl: null, error: errMsg });
+      this._recordEvent('session_error', 'WhatsApp Web browser failed', errMsg, { status: 'error' });
     });
 
     return this.getStatus();
@@ -143,6 +174,7 @@ class WaWebManager {
       try { fs.rmSync(AUTH_DIR, { recursive: true, force: true }); } catch {}
     }
     this._setState({ status: 'disconnected', qrDataUrl: null, phone: '', pushname: '', error: null });
+    this._recordEvent('session_disconnected', 'Device unlinked manually', wipeAuth ? 'Cleared saved browser session' : 'Paused session', { status: 'disconnected' });
     return this.getStatus();
   }
 

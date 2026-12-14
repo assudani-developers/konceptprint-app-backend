@@ -1,16 +1,15 @@
 import { Router } from 'express';
-import crypto from 'crypto';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { col, findById, insert, update, remove, getRoot, patchRoot, getSettings } from '../lib/db.js';
+import { emitRealtime } from '../lib/infra/realtime.js';
 import { waWeb, cleanPhone } from '../services/waWebClient.js';
+import { runAssistantCommand } from '../lib/waAssistant.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UPLOADS_ROOT = path.join(__dirname, '..', 'uploads');
 const sseClients = new Set();
-const STATUS_PRIORITY = { failed: 0, sent: 1, delivered: 2, read: 3 };
 const str = (v, n = 400) => String(v ?? '').trim().slice(0, n);
-const num = (v, fb = 0) => (Number.isFinite(Number(v)) ? Number(v) : fb);
 
 function broadcast(event, payload) {
   const frame = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
@@ -19,12 +18,41 @@ function broadcast(event, payload) {
   }
 }
 
+function recordWaEvent(ev = {}) {
+  const entry = insert('waWebLogs', {
+    kind: str(ev.kind || 'activity', 40),
+    title: str(ev.title || 'WhatsApp Web activity', 180),
+    detail: str(ev.detail || '', 400),
+    phone: str(ev.phone || '', 30),
+    status: str(ev.status || 'info', 30),
+    simulated: !!ev.simulated,
+    initiatedBy: str(ev.initiatedBy || 'System', 80),
+    linkUrl: str(ev.linkUrl || '', 300),
+    contactId: str(ev.contactId || '', 60),
+    at: ev.at || new Date().toISOString(),
+  });
+  // Keep log table light (retain latest 160 events)
+  const logs = col('waWebLogs');
+  if (logs.length > 160) {
+    const oldest = [...logs].sort((a, b) => new Date(a.at || 0) - new Date(b.at || 0)).slice(0, logs.length - 160);
+    for (const old of oldest) remove('waWebLogs', old.id);
+  }
+  broadcast('activity', entry);
+  emitRealtime('workspace', 'wa:activity', entry);
+  return entry;
+}
+
+function recentWaActivity(limit = 60) {
+  return [...col('waWebLogs')]
+    .sort((a, b) => new Date(b.at || 0) - new Date(a.at || 0))
+    .slice(0, limit);
+}
+
 function waConfig() {
   const cur = getRoot('whatsapp') || {};
   return {
     enabled: cur.enabled !== false,
     businessNumber: cur.businessNumber || waWeb.getStatus().phone || '',
-    campaignDelayMs: Math.max(300, Math.min(10000, num(cur.campaignDelayMs, 1200))),
     welcomeReply: cur.welcomeReply || 'Hi! Thanks for messaging Koncept Print. Share your budget & qty and we will send a curated proposal board right away.',
     triggers: Array.isArray(cur.triggers) ? cur.triggers : [],
   };
@@ -35,30 +63,21 @@ function ensureWaSeeded() {
     insert('waTemplates', {
       id: 'tpl-showcase',
       name: 'client_board_invite',
-      category: 'MARKETING',
-      language: 'en_US',
-      status: 'READY',
-      headerType: 'NONE',
+      category: 'PROPOSAL',
       body: 'Hi {{1}}, we curated a private corporate gifting & print proposal for {{2}}. Browse MOQs and approve your quote here: {{3}}',
       footer: 'Koncept Print Studio',
     });
     insert('waTemplates', {
       id: 'tpl-quote',
       name: 'quote_ready_alert',
-      category: 'UTILITY',
-      language: 'en_US',
-      status: 'READY',
-      headerType: 'NONE',
+      category: 'QUOTE',
       body: 'Hello {{1}}, your custom quote {{2}} is ready for review. Open your link to approve mockups or submit PO.',
       footer: 'Koncept Print B2B Desk',
     });
     insert('waTemplates', {
       id: 'tpl-dispatch',
       name: 'order_dispatch_update',
-      category: 'UTILITY',
-      language: 'en_US',
-      status: 'READY',
-      headerType: 'NONE',
+      category: 'DISPATCH',
       body: 'Good news {{1}}! Order {{2}} has been dispatched via {{3}} (AWB: {{4}}).',
       footer: 'Koncept Print Logistics',
     });
@@ -97,7 +116,18 @@ async function runAutoReply(contact, inboundText) {
   if (!replyBody) return null;
 
   const sent = await waWeb.sendText(contact.phone, replyBody);
-  if (!sent.success) return null;
+  if (!sent.success) {
+    recordWaEvent({
+      kind: 'send_failed',
+      title: `Auto-reply failed for ${contact.name}`,
+      detail: sent.error || 'Could not send via WhatsApp Web',
+      phone: contact.phone,
+      status: 'failed',
+      initiatedBy: 'Auto-Reply Bot',
+      contactId: contact.id,
+    });
+    return null;
+  }
 
   const msg = insert('waMessages', {
     contactId: contact.id,
@@ -106,12 +136,24 @@ async function runAutoReply(contact, inboundText) {
     body: replyBody,
     wamid: sent.messageId,
     simulated: !!sent.simulated,
-    status: 'sent',
+    status: sent.simulated ? 'queued' : 'sent',
     autoReply: true,
     timestamp: new Date().toISOString(),
   });
   update('waContacts', contact.id, { lastMessageText: replyBody, lastMessageAt: msg.timestamp });
   broadcast('message', { contactId: contact.id, message: msg });
+  emitRealtime('workspace', 'wa:message', { contactId: contact.id, message: msg });
+
+  recordWaEvent({
+    kind: 'auto_reply',
+    title: matched ? `Auto-reply triggered (#${matched.keyword})` : 'Welcome auto-reply initiated',
+    detail: `To ${contact.name} (+${contact.phone}): ${replyBody.slice(0, 110)}`,
+    phone: contact.phone,
+    status: sent.simulated ? 'queued' : 'sent',
+    simulated: !!sent.simulated,
+    initiatedBy: 'Auto-Reply Bot',
+    contactId: contact.id,
+  });
   return msg;
 }
 
@@ -135,18 +177,32 @@ async function handleInboundMessage({ phone, pushname, text, wamid }) {
     unreadCount: (contact.unreadCount || 0) + 1,
   });
   broadcast('message', { contactId: contact.id, message: inbound });
+  emitRealtime('workspace', 'wa:message', { contactId: contact.id, message: inbound });
+  recordWaEvent({
+    kind: 'inbound',
+    title: `Inbound WhatsApp message from ${contact.name}`,
+    detail: String(text || '').slice(0, 140),
+    phone: contact.phone,
+    status: 'received',
+    simulated: false,
+    initiatedBy: contact.name || `+${contact.phone}`,
+    contactId: contact.id,
+  });
   await runAutoReply(contact, text);
 }
 
 export function createWaWebhookRouter() {
   const w = Router();
-  w.get('/', (_req, res) => res.json({ ok: true, mode: 'whatsapp-web-puppeteer', status: waWeb.getStatus().status }));
-  w.post('/', (_req, res) => res.json({ ok: true, mode: 'whatsapp-web-puppeteer' }));
+  w.get('/', (_req, res) => res.json({ ok: true, mode: 'whatsapp-web-only', status: waWeb.getStatus().status }));
+  w.post('/', (_req, res) => res.json({ ok: true, mode: 'whatsapp-web-only' }));
   return w;
 }
 
+const DISABLED_BULK = (_req, res) =>
+  res.status(410).json({ error: 'Bulk messaging & Meta API are disabled. Use WhatsApp Web 1-to-1 chat or Assistant.' });
+
 // =========================================================================
-// Main WhatsApp Web CRM Router (/api/wa)
+// Main WhatsApp Web CRM & Assistant Router (/api/wa) — WhatsApp Web Only
 // =========================================================================
 export function createWaRouter() {
   const r = Router();
@@ -156,13 +212,13 @@ export function createWaRouter() {
     next();
   });
 
-  // Real-time SSE Stream for Live Chat & QR Session updates
+  // Real-time SSE Stream for Live Chat, Initiated Activity & QR Session updates
   r.get('/stream', (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
-    res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, webSession: waWeb.getStatus() })}\n\n`);
+    res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, webSession: waWeb.getStatus(), activity: recentWaActivity(20) })}\n\n`);
     sseClients.add(res);
     const keepAlive = setInterval(() => {
       try { res.write(': ping\n\n'); } catch { clearInterval(keepAlive); }
@@ -173,54 +229,97 @@ export function createWaRouter() {
     });
   });
 
-  // WhatsApp Web Puppeteer QR Session endpoints
+  // WhatsApp Web Puppeteer QR Session & Initiated Activity Log
   r.get('/web/status', (_req, res) => {
-    res.json(waWeb.getStatus());
+    res.json({ ...waWeb.getStatus(), activity: recentWaActivity(40) });
   });
 
-  r.post('/web/connect', async (_req, res) => {
-    const status = await waWeb.connect({
-      onStatus: (s) => broadcast('web_status', s),
-      onInbound: (m) => handleInboundMessage(m),
+  r.get('/web/activity', (_req, res) => {
+    res.json({ webSession: waWeb.getStatus(), activity: recentWaActivity(80) });
+  });
+
+  r.post('/web/connect', async (req, res) => {
+    const actor = req.staff?.name || 'Team';
+    recordWaEvent({
+      kind: 'session_requested',
+      title: 'QR link session initiated',
+      detail: `${actor} started WhatsApp Web QR connection`,
+      status: 'initializing',
+      initiatedBy: actor,
     });
-    res.json(status);
+    const status = await waWeb.connect({
+      onStatus: (s) => {
+        broadcast('web_status', s);
+        emitRealtime('workspace', 'wa:status', s);
+      },
+      onInbound: (m) => handleInboundMessage(m),
+      onEvent: (ev) => recordWaEvent({ ...ev, initiatedBy: 'WhatsApp Web' }),
+    });
+    res.json({ ...status, activity: recentWaActivity(40) });
   });
 
   r.post('/web/disconnect', async (req, res) => {
     const status = await waWeb.disconnect({ wipeAuth: req.body?.wipeAuth !== false });
-    res.json(status);
+    emitRealtime('workspace', 'wa:status', status);
+    res.json({ ...status, activity: recentWaActivity(40) });
   });
 
+  // Dashboard & Live Initiated Monitor (1-to-1 + Assistant + Auto-Replies)
   r.get('/dashboard', (_req, res) => {
     const contacts = col('waContacts');
-    const lists = col('waLists');
-    const campaigns = col('waCampaigns');
     const messages = col('waMessages');
+    const activity = recentWaActivity(40);
     const outbound = messages.filter((m) => m.direction === 'outbound');
     const inbound = messages.filter((m) => m.direction === 'inbound');
 
-    const statusCount = { sent: 0, delivered: 0, read: 0, failed: 0 };
+    const deliveryBreakdown = { sent: 0, queued: 0, autoReplies: 0, failed: 0 };
     for (const m of outbound) {
-      if (m.status in statusCount) statusCount[m.status] += 1;
-      else statusCount.sent += 1;
+      if (m.autoReply) deliveryBreakdown.autoReplies += 1;
+      if (m.status === 'failed') deliveryBreakdown.failed += 1;
+      else if (m.status === 'queued' || m.simulated) deliveryBreakdown.queued += 1;
+      else deliveryBreakdown.sent += 1;
     }
-    const deliveredOrRead = statusCount.delivered + statusCount.read;
-    const deliveryRate = outbound.length > 0 ? ((deliveredOrRead / outbound.length) * 100).toFixed(1) : '100.0';
 
     res.json({
-      totalLeads: contacts.length,
-      totalLists: lists.length,
-      totalCampaigns: campaigns.length,
+      mode: 'whatsapp-web-only',
+      totalContacts: contacts.length,
       totalTemplates: col('waTemplates').length,
       totalMessagesSent: outbound.length,
       totalMessagesReceived: inbound.length,
-      deliveryRate,
-      campaignStatus: statusCount,
+      totalAssistantActions: col('waAssistantMessages').filter((m) => m.role === 'user').length,
+      deliveryBreakdown,
+      webSession: waWeb.getStatus(),
+      recentActivity: activity,
       recentInbound: inbound.slice(0, 8).map((m) => {
         const c = findById('waContacts', m.contactId) || {};
         return { ...m, contactName: c.name || 'Unknown', phone: c.phone || '' };
       }),
     });
+  });
+
+  // Natural Language Assistant Chat (Category link + Client lead + Auto WhatsApp Send)
+  r.get('/assistant/history', (_req, res) => {
+    const items = [...col('waAssistantMessages')].sort((a, b) => new Date(a.at || 0) - new Date(b.at || 0));
+    res.json({ messages: items, webSession: waWeb.getStatus() });
+  });
+
+  r.post('/assistant/command', async (req, res) => {
+    try {
+      const result = await runAssistantCommand({
+        text: req.body?.text || req.body?.command || req.body?.message,
+        req,
+        staffName: req.staff?.name || 'Team',
+        onLogEvent: (ev) => recordWaEvent(ev),
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(err.status || 400).json({ error: err.message || 'Could not process command' });
+    }
+  });
+
+  r.delete('/assistant/history', (_req, res) => {
+    for (const m of [...col('waAssistantMessages')]) remove('waAssistantMessages', m.id);
+    res.json({ ok: true });
   });
 
   r.get('/settings', (_req, res) => {
@@ -229,7 +328,6 @@ export function createWaRouter() {
     res.json({
       enabled: wa.enabled,
       businessNumber: wa.businessNumber,
-      campaignDelayMs: wa.campaignDelayMs,
       welcomeReply: wa.welcomeReply,
       triggers: wa.triggers,
       webSession: waWeb.getStatus(),
@@ -241,19 +339,24 @@ export function createWaRouter() {
     const updated = patchRoot('whatsapp', {
       ...(req.body.enabled != null ? { enabled: !!req.body.enabled } : {}),
       ...(req.body.businessNumber != null ? { businessNumber: str(req.body.businessNumber, 40) } : {}),
-      ...(req.body.campaignDelayMs != null ? { campaignDelayMs: Math.max(300, Math.min(10000, num(req.body.campaignDelayMs, 1200))) } : {}),
       ...(req.body.welcomeReply != null ? { welcomeReply: str(req.body.welcomeReply, 600) } : {}),
       ...(Array.isArray(req.body.triggers) ? { triggers: req.body.triggers.slice(0, 30) } : {}),
+    });
+    recordWaEvent({
+      kind: 'settings_updated',
+      title: 'Auto-reply & Web settings updated',
+      detail: `Auto-reply ${updated.enabled !== false ? 'enabled' : 'paused'} · ${(updated.triggers || []).length} triggers`,
+      status: 'updated',
+      initiatedBy: req.staff?.name || 'Team',
     });
     res.json({ ok: true, whatsapp: updated, webSession: waWeb.getStatus() });
   });
 
+  // 1-to-1 Contacts (no bulk audience import or blast lists)
   r.get('/contacts', (req, res) => {
     const q = str(req.query.q, 100).toLowerCase();
     let list = col('waContacts');
-    if (q) {
-      list = list.filter((c) => `${c.name} ${c.company} ${c.phone} ${c.email}`.toLowerCase().includes(q));
-    }
+    if (q) list = list.filter((c) => `${c.name} ${c.company} ${c.phone} ${c.email}`.toLowerCase().includes(q));
     res.json(list);
   });
 
@@ -262,14 +365,20 @@ export function createWaRouter() {
     const name = str(req.body.name, 120);
     if (!phone || phone.length < 10) return res.status(400).json({ error: 'Valid phone number is required' });
     const existing = col('waContacts').find((c) => cleanPhone(c.phone) === phone);
-    if (existing) return res.json(update('waContacts', existing.id, { name: name || existing.name, company: str(req.body.company || existing.company, 120), email: str(req.body.email || existing.email, 120) }));
+    if (existing) {
+      return res.json(update('waContacts', existing.id, {
+        name: name || existing.name,
+        company: str(req.body.company || existing.company, 120),
+        email: str(req.body.email || existing.email, 120),
+      }));
+    }
     const row = insert('waContacts', {
       name: name || `+${phone}`,
       company: str(req.body.company, 120),
       phone,
       email: str(req.body.email, 120),
-      tags: Array.isArray(req.body.tags) ? req.body.tags : ['Lead'],
-      optedIn: req.body.optedIn !== false,
+      tags: Array.isArray(req.body.tags) ? req.body.tags : ['Client'],
+      optedIn: true,
       lastInboundAt: null,
       lastMessageText: '',
       lastMessageAt: new Date().toISOString(),
@@ -278,85 +387,12 @@ export function createWaRouter() {
     res.json(row);
   });
 
-  r.post('/contacts/import', (req, res) => {
-    const rows = Array.isArray(req.body.contacts) ? req.body.contacts : [];
-    if (!rows.length) return res.status(400).json({ error: 'Provide at least one contact row' });
-    let added = 0;
-    let updatedCount = 0;
-    const listId = str(req.body.listId, 80);
-    const ids = [];
-    for (const item of rows.slice(0, 500)) {
-      const phone = cleanPhone(item.phone || item.mobile || '');
-      if (!phone || phone.length < 10) continue;
-      const name = str(item.name || item.contactName, 120) || `+${phone}`;
-      const existing = col('waContacts').find((c) => cleanPhone(c.phone) === phone);
-      if (existing) {
-        update('waContacts', existing.id, { name, company: str(item.company || existing.company, 120), email: str(item.email || existing.email, 120) });
-        ids.push(existing.id);
-        updatedCount += 1;
-      } else {
-        const created = insert('waContacts', {
-          name,
-          company: str(item.company, 120),
-          phone,
-          email: str(item.email, 120),
-          tags: ['Imported'],
-          optedIn: true,
-          lastInboundAt: null,
-          lastMessageText: '',
-          lastMessageAt: new Date().toISOString(),
-          unreadCount: 0,
-        });
-        ids.push(created.id);
-        added += 1;
-      }
-    }
-    if (listId) {
-      const list = findById('waLists', listId);
-      if (list) update('waLists', list.id, { contactIds: [...new Set([...(list.contactIds || []), ...ids])] });
-    }
-    res.json({ ok: true, added, updated: updatedCount, totalProcessed: ids.length });
-  });
-
-  r.patch('/contacts/:id', (req, res) => {
-    const patch = {};
-    if (req.body.name != null) patch.name = str(req.body.name, 120);
-    if (req.body.company != null) patch.company = str(req.body.company, 120);
-    if (req.body.email != null) patch.email = str(req.body.email, 120);
-    if (req.body.optedIn != null) patch.optedIn = !!req.body.optedIn;
-    if (Array.isArray(req.body.tags)) patch.tags = req.body.tags.slice(0, 12);
-    const updated = update('waContacts', req.params.id, patch);
-    if (!updated) return res.status(404).json({ error: 'Contact not found' });
-    res.json(updated);
-  });
-
   r.delete('/contacts/:id', (req, res) => res.json({ ok: remove('waContacts', req.params.id) }));
 
-  r.get('/lists', (_req, res) => {
-    res.json(col('waLists').map((l) => ({ ...l, count: (l.contactIds || []).length })));
-  });
-
-  r.post('/lists', (req, res) => {
-    const name = str(req.body.name, 120);
-    if (!name) return res.status(400).json({ error: 'List name is required' });
-    const row = insert('waLists', { name, description: str(req.body.description, 300), contactIds: Array.isArray(req.body.contactIds) ? req.body.contactIds : [] });
-    res.json(row);
-  });
-
-  r.patch('/lists/:id', (req, res) => {
-    const updated = update('waLists', req.params.id, {
-      ...(req.body.name != null ? { name: str(req.body.name, 120) } : {}),
-      ...(Array.isArray(req.body.contactIds) ? { contactIds: [...new Set(req.body.contactIds)] } : {}),
-    });
-    if (!updated) return res.status(404).json({ error: 'List not found' });
-    res.json(updated);
-  });
-
-  r.delete('/lists/:id', (req, res) => res.json({ ok: remove('waLists', req.params.id) }));
-
+  // 1-to-1 Live Chat Endpoints
   r.get('/messages/conversations', (_req, res) => {
     const contacts = [...col('waContacts')].sort((a, b) => new Date(b.lastMessageAt || 0) - new Date(a.lastMessageAt || 0));
-    res.json(contacts.map((c) => ({ ...c, window: { open: true } })));
+    res.json(contacts);
   });
 
   r.get('/messages/inbound', (_req, res) => {
@@ -371,7 +407,7 @@ export function createWaRouter() {
     const messages = col('waMessages')
       .filter((m) => m.contactId === contact.id)
       .sort((a, b) => new Date(a.timestamp || 0) - new Date(b.timestamp || 0));
-    res.json({ contact, messages, window: { open: true } });
+    res.json({ contact, messages });
   });
 
   r.post('/messages/send', async (req, res) => {
@@ -388,7 +424,18 @@ export function createWaRouter() {
       ? await waWeb.sendMedia(contact.phone, { link: mediaUrl, localPath, caption: text })
       : await waWeb.sendText(contact.phone, text);
 
-    if (!sent.success) return res.status(400).json({ error: sent.error });
+    if (!sent.success) {
+      recordWaEvent({
+        kind: 'send_failed',
+        title: `Failed 1-to-1 message to ${contact.name}`,
+        detail: sent.error,
+        phone: contact.phone,
+        status: 'failed',
+        initiatedBy: req.staff?.name || 'Team',
+        contactId: contact.id,
+      });
+      return res.status(400).json({ error: sent.error });
+    }
 
     const msg = insert('waMessages', {
       contactId: contact.id,
@@ -398,11 +445,23 @@ export function createWaRouter() {
       mediaUrl: mediaUrl || null,
       wamid: sent.messageId,
       simulated: !!sent.simulated,
-      status: sent.simulated ? 'delivered' : 'sent',
+      status: sent.simulated ? 'queued' : 'sent',
       timestamp: new Date().toISOString(),
     });
     update('waContacts', contact.id, { lastMessageText: msg.body, lastMessageAt: msg.timestamp });
     broadcast('message', { contactId: contact.id, message: msg });
+    emitRealtime('workspace', 'wa:message', { contactId: contact.id, message: msg });
+
+    recordWaEvent({
+      kind: 'outbound',
+      title: `Sent WhatsApp message to ${contact.name}`,
+      detail: msg.body.slice(0, 120),
+      phone: contact.phone,
+      status: sent.simulated ? 'queued' : 'sent',
+      simulated: !!sent.simulated,
+      initiatedBy: req.staff?.name || 'Team',
+      contactId: contact.id,
+    });
     res.json({ ok: true, message: msg, simulated: !!sent.simulated });
   });
 
@@ -410,11 +469,11 @@ export function createWaRouter() {
     const contact = findById('waContacts', req.body.contactId);
     if (!contact) return res.status(404).json({ error: 'Contact not found' });
     const tplName = str(req.body.templateName, 120);
-    if (!tplName) return res.status(400).json({ error: 'Template name is required' });
+    if (!tplName) return res.status(400).json({ error: 'Quick reply name is required' });
     const tpl = col('waTemplates').find((t) => t.name === tplName);
     const params = Array.isArray(req.body.params) ? req.body.params : [];
 
-    let rendered = tpl?.body || `Template: ${tplName}`;
+    let rendered = tpl?.body || tplName;
     params.forEach((val, idx) => { rendered = rendered.replaceAll(`{{${idx + 1}}}`, String(val)); });
 
     const sent = await waWeb.sendText(contact.phone, rendered);
@@ -423,16 +482,28 @@ export function createWaRouter() {
     const msg = insert('waMessages', {
       contactId: contact.id,
       direction: 'outbound',
-      type: 'template',
+      type: 'quick_reply',
       templateName: tplName,
       body: rendered,
       wamid: sent.messageId,
       simulated: !!sent.simulated,
-      status: sent.simulated ? 'delivered' : 'sent',
+      status: sent.simulated ? 'queued' : 'sent',
       timestamp: new Date().toISOString(),
     });
     update('waContacts', contact.id, { lastMessageText: msg.body, lastMessageAt: msg.timestamp });
     broadcast('message', { contactId: contact.id, message: msg });
+    emitRealtime('workspace', 'wa:message', { contactId: contact.id, message: msg });
+
+    recordWaEvent({
+      kind: 'outbound',
+      title: `Sent quick reply "${tplName}" to ${contact.name}`,
+      detail: rendered.slice(0, 120),
+      phone: contact.phone,
+      status: sent.simulated ? 'queued' : 'sent',
+      simulated: !!sent.simulated,
+      initiatedBy: req.staff?.name || 'Team',
+      contactId: contact.id,
+    });
     res.json({ ok: true, message: msg });
   });
 
@@ -448,7 +519,7 @@ export function createWaRouter() {
       direction: 'inbound',
       type: 'text',
       body: text,
-      wamid: `wamid.sim.in.${Date.now()}`,
+      wamid: `ww.sim.in.${Date.now()}`,
       status: 'delivered',
       timestamp: ts,
     });
@@ -459,23 +530,31 @@ export function createWaRouter() {
       unreadCount: (contact.unreadCount || 0) + 1,
     });
     broadcast('message', { contactId: contact.id, message: inbound });
+    recordWaEvent({
+      kind: 'inbound',
+      title: `Inbound reply test (${contact.name})`,
+      detail: text.slice(0, 140),
+      phone: contact.phone,
+      status: 'received',
+      simulated: true,
+      initiatedBy: contact.name,
+      contactId: contact.id,
+    });
     const autoReply = await runAutoReply(contact, text);
     res.json({ ok: true, inbound, autoReply });
   });
 
+  // Reusable Quick Replies (for 1-to-1 WhatsApp Web chats)
   r.get('/templates', (_req, res) => res.json(col('waTemplates')));
 
   r.post('/templates', (req, res) => {
     const name = str(req.body.name, 100).toLowerCase().replace(/[^a-z0-9_]/g, '_');
     const body = str(req.body.body, 1024);
-    if (!name || !body) return res.status(400).json({ error: 'Template name and body are required' });
+    if (!name || !body) return res.status(400).json({ error: 'Quick reply name and body are required' });
 
     const row = insert('waTemplates', {
       name,
-      category: str(req.body.category || 'MARKETING', 30).toUpperCase(),
-      language: str(req.body.language || 'en_US', 20),
-      status: 'READY',
-      headerType: str(req.body.headerType || 'NONE', 20),
+      category: str(req.body.category || 'GENERAL', 30).toUpperCase(),
       body,
       footer: str(req.body.footer, 60),
     });
@@ -484,76 +563,7 @@ export function createWaRouter() {
 
   r.delete('/templates/:id', (req, res) => res.json({ ok: remove('waTemplates', req.params.id) }));
 
-  r.get('/campaigns', (_req, res) => res.json(col('waCampaigns')));
-
-  r.post('/campaigns', async (req, res) => {
-    const name = str(req.body.name, 140);
-    const templateName = str(req.body.templateName, 120);
-    const listId = str(req.body.listId, 80);
-    if (!name || !templateName) return res.status(400).json({ error: 'Campaign name and template are required' });
-
-    const list = listId ? findById('waLists', listId) : null;
-    const targetContacts = list
-      ? col('waContacts').filter((c) => (list.contactIds || []).includes(c.id) && c.optedIn !== false)
-      : col('waContacts').filter((c) => c.optedIn !== false);
-
-    const tpl = col('waTemplates').find((t) => t.name === templateName);
-    const cfg = waConfig();
-    const vars = Array.isArray(req.body.variables) ? req.body.variables : [];
-    const liveSession = waWeb.getStatus().status === 'connected';
-
-    let sentCount = 0;
-    let deliveredCount = 0;
-    let failedCount = 0;
-
-    for (let i = 0; i < targetContacts.length; i++) {
-      const c = targetContacts[i];
-      if (liveSession && i > 0) await new Promise((rWait) => setTimeout(rWait, cfg.campaignDelayMs));
-      const filled = vars.map((v) => String(v).replaceAll('{{name}}', c.name || 'Partner').replaceAll('{{company}}', c.company || 'your team'));
-      let rendered = tpl?.body || templateName;
-      filled.forEach((val, idx) => { rendered = rendered.replaceAll(`{{${idx + 1}}}`, val); });
-      rendered = rendered.replaceAll('{{1}}', c.name || 'there').replaceAll('{{2}}', c.company || 'your team').replaceAll('{{3}}', '/board/demo');
-
-      const rSend = await waWeb.sendText(c.phone, rendered);
-      if (rSend.success) {
-        sentCount += 1;
-        if (rSend.simulated) deliveredCount += 1;
-        const m = insert('waMessages', {
-          contactId: c.id,
-          direction: 'outbound',
-          type: 'template',
-          templateName,
-          body: rendered,
-          wamid: rSend.messageId,
-          simulated: !!rSend.simulated,
-          status: rSend.simulated ? 'delivered' : 'sent',
-          timestamp: new Date().toISOString(),
-        });
-        update('waContacts', c.id, { lastMessageText: rendered, lastMessageAt: m.timestamp });
-      } else {
-        failedCount += 1;
-      }
-    }
-
-    const row = insert('waCampaigns', {
-      name,
-      listId: list?.id || '',
-      listName: list?.name || 'All opted-in contacts',
-      templateName,
-      status: 'completed',
-      totalRecipients: targetContacts.length,
-      sent: sentCount,
-      delivered: deliveredCount,
-      read: 0,
-      failed: failedCount,
-      completedAt: new Date().toISOString(),
-    });
-    broadcast('campaign', row);
-    res.json(row);
-  });
-
-  r.delete('/campaigns/:id', (req, res) => res.json({ ok: remove('waCampaigns', req.params.id) }));
-
+  // Media Assets for 1-to-1 Chats
   r.get('/media', (_req, res) => res.json(col('waMedia')));
   r.post('/media', (req, res) => {
     const title = str(req.body.title, 120);
@@ -563,7 +573,12 @@ export function createWaRouter() {
   });
   r.delete('/media/:id', (req, res) => res.json({ ok: remove('waMedia', req.params.id) }));
 
-  r.get('/webhook-logs', (_req, res) => res.json([]));
+  // Explicitly disable Bulk Campaigns, Audience Lists & Meta Webhook logs
+  r.all('/campaigns', DISABLED_BULK);
+  r.all('/campaigns/:id', DISABLED_BULK);
+  r.all('/lists', DISABLED_BULK);
+  r.all('/lists/:id', DISABLED_BULK);
+  r.all('/contacts/import', DISABLED_BULK);
 
   return r;
 }

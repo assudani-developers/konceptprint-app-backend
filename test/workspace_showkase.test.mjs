@@ -650,4 +650,36 @@ test('Showkase-style workspace features', { skip: SKIP_REASON }, async (t) => {
     assert.ok(anyCat);
     assert.equal((await call('DELETE', `/api/workspace/categories/${cat.id}`, null, owner)).status, 200);
   });
+
+  await t.test('whatsapp web-only assistant chat automation, activity feed & bulk/meta disabled', async () => {
+    const cats = (await call('GET', '/api/categories')).body;
+    const cat = cats[0];
+    assert.ok(cat?.name);
+
+    const bulk1 = await call('POST', '/api/wa/campaigns', { name: 'Blast', templateName: 'client_board_invite' }, owner);
+    assert.equal(bulk1.status, 410);
+    const bulk2 = await call('POST', '/api/wa/lists', { name: 'Bulk List' }, owner);
+    assert.equal(bulk2.status, 410);
+
+    const cmd = `merko ${cat.name} category ka link bana kar de naam Rahul Sharma no 9876543210 aur send krde`;
+    const res = await call('POST', '/api/wa/assistant/command', { text: cmd }, owner);
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.equal(res.body.ok, true);
+    assert.equal(res.body.created.contact.name, 'Rahul Sharma');
+    assert.equal(res.body.created.contact.phone, '919876543210');
+    assert.ok(res.body.created.link.slug);
+    assert.match(res.body.created.linkUrl, /\/c\//);
+    assert.ok(res.body.created.lead.id);
+    assert.ok(res.body.created.whatsappMessage.body.includes(res.body.created.link.slug));
+
+    const hist = (await call('GET', '/api/wa/assistant/history', null, owner)).body;
+    assert.ok(hist.messages.length >= 2);
+
+    const act = (await call('GET', '/api/wa/web/activity', null, owner)).body;
+    assert.ok(Array.isArray(act.activity) && act.activity.some((e) => e.kind === 'assistant_action' && e.phone === '919876543210'));
+
+    const dash = (await call('GET', '/api/wa/dashboard', null, owner)).body;
+    assert.equal(dash.mode, 'whatsapp-web-only');
+    assert.ok(Array.isArray(dash.recentActivity));
+  });
 });
