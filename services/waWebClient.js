@@ -116,8 +116,6 @@ class WaWebManager {
       authStrategy: new LocalAuth({ clientId: CLIENT_ID, dataPath: AUTH_DIR }),
       webVersionCache: { type: 'none' },
       userAgent: CHROME_USER_AGENT,
-      deviceName: 'FlowKase Studio',
-      browserName: 'Chrome',
       authTimeoutMs: 60000,
       qrMaxRetries: 4,
       puppeteer: {
