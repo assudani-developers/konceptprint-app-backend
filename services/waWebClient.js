@@ -21,6 +21,13 @@ function clearStaleProfileLocks() {
   }
 }
 
+function wipeSessionDir() {
+  const sessionDir = path.join(AUTH_DIR, `session-${CLIENT_ID}`);
+  try {
+    fs.rmSync(sessionDir, { recursive: true, force: true });
+  } catch {}
+}
+
 function detectChromeExecutable() {
   const candidates = [
     process.env.PUPPETEER_EXECUTABLE_PATH,
@@ -90,7 +97,7 @@ class WaWebManager {
     this._onStatus?.(this.getStatus());
   }
 
-  async connect({ onStatus, onInbound, onEvent } = {}) {
+  async connect({ onStatus, onInbound, onEvent, _retriedFresh = false } = {}) {
     if (onStatus) this._onStatus = onStatus;
     if (onInbound) this._onInbound = onInbound;
     if (onEvent) this._onEvent = onEvent;
@@ -116,15 +123,16 @@ class WaWebManager {
       authStrategy: new LocalAuth({ clientId: CLIENT_ID, dataPath: AUTH_DIR }),
       webVersionCache: { type: 'none' },
       userAgent: CHROME_USER_AGENT,
-      authTimeoutMs: 60000,
+      authTimeoutMs: 45000,
       qrMaxRetries: 4,
       puppeteer: {
         headless: true,
         ...(executablePath ? { executablePath } : {}),
-        args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--no-first-run', '--disable-extensions'],
+        args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
       },
     });
     this.client = client;
+    let reachedAuth = false;
 
     client.on('qr', async (qr) => {
       if (this.client !== client) return;
@@ -139,12 +147,14 @@ class WaWebManager {
     });
 
     client.on('authenticated', () => {
+      reachedAuth = true;
       if (this.client !== client) return;
       this._setState({ status: 'authenticated', qrDataUrl: null, error: null });
       this._recordEvent('authenticated', 'QR scanned, syncing WhatsApp chats', 'Phone linked with WhatsApp Web browser', { status: 'authenticated' });
     });
 
     client.on('ready', () => {
+      reachedAuth = true;
       if (this.client !== client) return;
       const info = client.info || {};
       this._setState({
@@ -160,7 +170,7 @@ class WaWebManager {
     client.on('auth_failure', (msg) => {
       if (this.client === client) this.client = null;
       client.destroy().catch(() => {});
-      clearStaleProfileLocks();
+      wipeSessionDir();
       this._setState({ status: 'error', qrDataUrl: null, error: String(msg || 'Authentication failed') });
       this._recordEvent('session_error', 'WhatsApp Web auth failed', String(msg || 'Authentication failed'), { status: 'error' });
     });
@@ -185,12 +195,22 @@ class WaWebManager {
     });
 
     client.initialize().catch(async (err) => {
+      const wasActive = this.client === client;
       await client.destroy().catch(() => {});
-      clearStaleProfileLocks();
-      if (this.client === client) this.client = null;
+      if (wasActive) this.client = null;
       const errMsg = err?.message || 'Could not launch WhatsApp Web browser';
-      this._setState({ status: 'error', qrDataUrl: null, error: errMsg });
-      this._recordEvent('session_error', 'WhatsApp Web browser failed', errMsg, { status: 'error' });
+      // Self-heal if an old/corrupted unauthenticated Chrome profile wedged WhatsApp Web startup
+      if (wasActive && !reachedAuth && !_retriedFresh && /waiting failed|auth timeout|protocol|target closed/i.test(errMsg)) {
+        wipeSessionDir();
+        this._recordEvent('browser_reset', 'Resetting stale WhatsApp browser cache', 'Retrying with clean session profile', { status: 'initializing' });
+        await this.connect({ _retriedFresh: true });
+        return;
+      }
+      clearStaleProfileLocks();
+      if (wasActive) {
+        this._setState({ status: 'error', qrDataUrl: null, error: errMsg });
+        this._recordEvent('session_error', 'WhatsApp Web browser failed', errMsg, { status: 'error' });
+      }
     });
 
     return this.getStatus();
