@@ -2,6 +2,7 @@
 // progress steps and "what's next", matched to Showkase's rules in lib/showkaseLogic.js.
 import { Router } from 'express';
 import { col, findById, insert, update, remove, getSettings, setSettings, code } from '../lib/db.js';
+import { runWithSerializedLock } from '../lib/infra/redisClient.js';
 import { allocateInvoiceNumber, invoiceOut } from './workspace.js';
 import { canSeeCosts } from '../lib/auth.js';
 import { hydrateShowcase } from './showcases.js';
@@ -337,67 +338,71 @@ r.delete('/order/:id/payments/:pid', (req, res) => {
 
 // Make a proforma or tax invoice from the approved quote: items, prices and taxes are copied;
 // the GST type follows the place of supply.
-r.post('/order/:id/invoices', (req, res) => {
-  const sc = findOrder(req.params.id);
-  if (!sc) return res.status(404).json({ error: 'Order not found' });
-  const h = hydrateShowcase(sc);
-  if (!h.shortlist.length) return res.status(400).json({ error: 'Nothing in the quote to invoice yet.' });
-  const kind = req.body.kind === 'proforma' ? 'proforma' : 'tax';
-  const s = getSettings();
-  const indian = (s.country || 'India') === 'India';
-  const pos = str(req.body.placeOfSupply, 2) || stateCode(sc.clientGstin) || stateCode(s.gstin) || '';
-  const split = s.cgstSgst !== false;
-  const mode = !split ? 'single' : invoiceTaxMode(s.gstin, pos, indian);
-  const items = h.shortlist.map((l) => {
-    const p = findById('products', l.productId) || {};
-    return {
-      productId: l.productId, name: l.productName, model: p.model || p.sku || '', hsn: p.hsn || '', qty: l.qty,
-      unitPrice: l.unit, total: l.total, gstRate: p.gstRate ?? null, brandingNote: l.brandingNote || '',
-    };
-  });
-  const subtotal = r2(items.reduce((a, x) => a + x.total, 0));
-  const totals = quoteTotals(items.map((x) => ({ amount: x.total, tax_rate: x.gstRate })), {
-    discount: num(h.quoteSummary.discount), charges: num(h.quoteSummary.charges),
-    defaultRate: num(s.gstRate, 18), mode, taxLabel: s.taxName || 'GST', roundOff: s.roundOff !== false,
-  });
-  const invoiceDate = str(req.body.invoiceDate, 10) || todayIso();
-  const dueDays = num(s.paymentDueDays, 15);
-  const dueDate = str(req.body.dueDate, 10) || new Date(new Date(`${invoiceDate}T00:00:00+05:30`).getTime() + dueDays * dayMs + 5.5 * 36e5).toISOString().slice(0, 10);
-  const row = insert('payments', {
-    invoiceNumber: allocateInvoiceNumber(kind === 'proforma' ? 'proforma' : 'gst'),
-    type: kind === 'proforma' ? 'Proforma' : 'Tax Invoice',
-    billingMode: 'gst',
-    showcaseId: sc.id,
-    orderNumber: sc.number || '',
-    clientName: sc.company || sc.clientName,
-    attn: sc.clientName || '',
-    clientGstin: sc.clientGstin || '',
-    clientPo: sc.poNumber || '',
-    placeOfSupply: pos,
-    taxMode: totals.mode,
-    items,
-    subtotal,
-    discount: totals.discount,
-    charges: totals.charges,
-    chargesLabel: sc.chargesLabel || 'Delivery',
-    taxable: totals.taxable,
-    taxes: totals.taxes,
-    taxAmount: totals.gst,
-    roundOff: totals.round_off,
-    amount: totals.total,
-    inWords: indian ? amountInWords(totals.total) : '',
-    gstPct: num(s.gstRate, 18),
-    invoiceDate: new Date(`${invoiceDate}T12:00:00+05:30`).toISOString(),
-    dueDate: new Date(`${dueDate}T12:00:00+05:30`).toISOString(),
-    status: 'active',
-    stockDeducted: false, // stock moves when the goods are dispatched
-    receipts: [],
-    notes: str(req.body.note, 400),
-    method: '',
-    createdBy: staffName(req),
-  });
-  settleOrder(findById('showcases', sc.id));
-  res.json({ invoice: invoiceOut(findById('payments', row.id)), billing: billingOut(findById('showcases', sc.id)) });
+r.post('/order/:id/invoices', async (req, res, next) => {
+  try {
+    const sc = findOrder(req.params.id);
+    if (!sc) return res.status(404).json({ error: 'Order not found' });
+    const h = hydrateShowcase(sc);
+    if (!h.shortlist.length) return res.status(400).json({ error: 'Nothing in the quote to invoice yet.' });
+    const kind = req.body.kind === 'proforma' ? 'proforma' : 'tax';
+    const s = getSettings();
+    const indian = (s.country || 'India') === 'India';
+    const pos = str(req.body.placeOfSupply, 2) || stateCode(sc.clientGstin) || stateCode(s.gstin) || '';
+    const split = s.cgstSgst !== false;
+    const mode = !split ? 'single' : invoiceTaxMode(s.gstin, pos, indian);
+    const items = h.shortlist.map((l) => {
+      const p = findById('products', l.productId) || {};
+      return {
+        productId: l.productId, name: l.productName, model: p.model || p.sku || '', hsn: p.hsn || '', qty: l.qty,
+        unitPrice: l.unit, total: l.total, gstRate: p.gstRate ?? null, brandingNote: l.brandingNote || '',
+      };
+    });
+    const subtotal = r2(items.reduce((a, x) => a + x.total, 0));
+    const totals = quoteTotals(items.map((x) => ({ amount: x.total, tax_rate: x.gstRate })), {
+      discount: num(h.quoteSummary.discount), charges: num(h.quoteSummary.charges),
+      defaultRate: num(s.gstRate, 18), mode, taxLabel: s.taxName || 'GST', roundOff: s.roundOff !== false,
+    });
+    const invoiceDate = str(req.body.invoiceDate, 10) || todayIso();
+    const dueDays = num(s.paymentDueDays, 15);
+    const dueDate = str(req.body.dueDate, 10) || new Date(new Date(`${invoiceDate}T00:00:00+05:30`).getTime() + dueDays * dayMs + 5.5 * 36e5).toISOString().slice(0, 10);
+    const row = await runWithSerializedLock('invoice-seq', async () => insert('payments', {
+      invoiceNumber: allocateInvoiceNumber(kind === 'proforma' ? 'proforma' : 'gst'),
+      type: kind === 'proforma' ? 'Proforma' : 'Tax Invoice',
+      billingMode: 'gst',
+      showcaseId: sc.id,
+      orderNumber: sc.number || '',
+      clientName: sc.company || sc.clientName,
+      attn: sc.clientName || '',
+      clientGstin: sc.clientGstin || '',
+      clientPo: sc.poNumber || '',
+      placeOfSupply: pos,
+      taxMode: totals.mode,
+      items,
+      subtotal,
+      discount: totals.discount,
+      charges: totals.charges,
+      chargesLabel: sc.chargesLabel || 'Delivery',
+      taxable: totals.taxable,
+      taxes: totals.taxes,
+      taxAmount: totals.gst,
+      roundOff: totals.round_off,
+      amount: totals.total,
+      inWords: indian ? amountInWords(totals.total) : '',
+      gstPct: num(s.gstRate, 18),
+      invoiceDate: new Date(`${invoiceDate}T12:00:00+05:30`).toISOString(),
+      dueDate: new Date(`${dueDate}T12:00:00+05:30`).toISOString(),
+      status: 'active',
+      stockDeducted: false, // stock moves when the goods are dispatched
+      receipts: [],
+      notes: str(req.body.note, 400),
+      method: '',
+      createdBy: staffName(req),
+    }));
+    settleOrder(findById('showcases', sc.id));
+    res.json({ invoice: invoiceOut(findById('payments', row.id)), billing: billingOut(findById('showcases', sc.id)) });
+  } catch (err) {
+    next(err);
+  }
 });
 
 // ---- Production per line ----

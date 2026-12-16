@@ -13,6 +13,8 @@ import { parseCatalogueUpload } from '../lib/catalogueOcr.js';
 import { optionalUser, requireManager, canSeeCosts, WORKSPACE_ROLES } from '../lib/auth.js';
 import { emitRealtime } from '../lib/infra/realtime.js';
 import { runJsonBackup } from '../lib/infra/backup.js';
+import { getCacheStats, getCircuitState, getQueueStats, isRedisReady, runWithSerializedLock } from '../lib/infra/redisClient.js';
+import { getLatencySummary } from '../lib/infra/observability.js';
 import { productionOut } from './customers.js';
 import { hydrateShowcase } from './showcases.js';
 import { LEAD_LOST_REASONS, CALL_OUTCOMES, ACTIVITY_KINDS, FOLLOW_UP_KINDS, followUpBucket, last10, LEAD_IMPORT_FIELDS, guessLeadColumns, leadRowProblem, parseSheetDate } from '../lib/showkaseLogic.js';
@@ -850,7 +852,6 @@ r.post('/payments', async (req, res, next) => {
     }
 
     const customNo = str(req.body.invoiceNumber, 40);
-    const invoiceNumber = customNo || allocateInvoiceNumber(isProforma ? 'proforma' : billingMode);
     const invoiceDate = isoOrEmpty(req.body.invoiceDate) || new Date().toISOString();
     const dueDays = num(s.paymentDueDays, 15);
     const receipts = [];
@@ -858,25 +859,28 @@ r.post('/payments', async (req, res, next) => {
       receipts.push({ id: code('RC'), amount, method: str(req.body.method || 'UPI / Bank Transfer', 40), at: new Date().toISOString(), ref: '', by: staffName(req) });
     }
     const billType = isProforma ? 'Proforma' : (billingMode === 'non_gst' ? 'Without GST Bill' : 'Tax Invoice');
-    const row = insert('payments', {
-      invoiceNumber,
-      billingMode,
-      gstPct,
-      items: cleanItems,
-      subtotal,
-      clientName,
-      clientGstin: billingMode === 'non_gst' ? '' : str(req.body.clientGstin, 20).toUpperCase(),
-      orderNumber: str(req.body.orderNumber, 40),
-      amount,
-      taxAmount,
-      method: str(req.body.method || 'UPI / Bank Transfer', 40),
-      type: billType,
-      invoiceDate,
-      dueDate: isoOrEmpty(req.body.dueDate) || new Date(new Date(invoiceDate).getTime() + dueDays * dayMs).toISOString(),
-      status: 'active',
-      stockDeducted: trackedLines.length > 0,
-      receipts,
-      notes: str(req.body.notes, 400),
+    const row = await runWithSerializedLock('invoice-seq', async () => {
+      const invoiceNumber = customNo || allocateInvoiceNumber(isProforma ? 'proforma' : billingMode);
+      return insert('payments', {
+        invoiceNumber,
+        billingMode,
+        gstPct,
+        items: cleanItems,
+        subtotal,
+        clientName,
+        clientGstin: billingMode === 'non_gst' ? '' : str(req.body.clientGstin, 20).toUpperCase(),
+        orderNumber: str(req.body.orderNumber, 40),
+        amount,
+        taxAmount,
+        method: str(req.body.method || 'UPI / Bank Transfer', 40),
+        type: billType,
+        invoiceDate,
+        dueDate: isoOrEmpty(req.body.dueDate) || new Date(new Date(invoiceDate).getTime() + dueDays * dayMs).toISOString(),
+        status: 'active',
+        stockDeducted: trackedLines.length > 0,
+        receipts,
+        notes: str(req.body.notes, 400),
+      });
     });
 
     for (const line of trackedLines) {
@@ -2359,6 +2363,18 @@ export function dailySummaryText(now = new Date()) {
 r.get('/daily-summary', (req, res) => {
   const s = getSettings();
   res.json({ text: dailySummaryText(), to: s.dailySummaryTo || s.whatsapp || '', enabled: !!s.dailySummary });
+});
+
+r.get('/observability', async (req, res) => {
+  const logs = await Promise.resolve(getErrorLogs()).catch(() => []);
+  res.json({
+    latency: getLatencySummary(),
+    cache: getCacheStats(),
+    queue: await getQueueStats(),
+    redis: isRedisReady(),
+    circuits: { smtp: getCircuitState('smtp') },
+    recentErrors: Array.isArray(logs) ? logs.slice(0, 20) : [],
+  });
 });
 
 export default r;

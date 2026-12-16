@@ -7,6 +7,7 @@ import { optionalUser, requireUser } from '../lib/auth.js';
 import { buildQuote, financialYear } from '../lib/commerce.js';
 import { rateLimit } from '../lib/rateLimit.js';
 import { emitRealtime } from '../lib/infra/realtime.js';
+import { runWithSerializedLock } from '../lib/infra/redisClient.js';
 
 const r = Router();
 const s = (v) => (typeof v === 'string' ? v.trim() : '');
@@ -77,7 +78,7 @@ r.post('/', optionalUser, rateLimit({ tier: 'order', windowMs: 10 * 60e3, max: 4
 
       const isOrg = ['business', 'reseller'].includes(req.user?.accountType);
       const now = new Date().toISOString();
-      const order = insert('orders', {
+      const order = await runWithSerializedLock('app-order-invoice-seq', async () => insert('orders', {
         number: code('KP'),
         invoiceNo: nextInvoiceNo(),
         idempotencyKey: key || undefined,
@@ -97,8 +98,8 @@ r.post('/', optionalUser, rateLimit({ tier: 'order', windowMs: 10 * 60e3, max: 4
         amountDue: q.totals.total,
         status: 'placed',
         source: 'app',
-        timeline: [{ status: 'placed', at: now, note: 'Order placed via Koncept App' }],
-      });
+        timeline: [{ status: 'placed', at: now, note: 'Order placed via FlowKase App' }],
+      }));
       await upsertRowDirect('orders', order).catch(() => {});
       emitRealtime('workspace', 'order:created', { id: order.id, number: order.number, total: order.total });
       return { statusCode: 200, body: { order } };

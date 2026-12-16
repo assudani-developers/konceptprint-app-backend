@@ -12,6 +12,7 @@ import {
   securityHeadersMiddleware,
 } from './lib/infra/security.js';
 import { closeRedis, createSmartRateLimiter, getQueueStats, isRedisReady } from './lib/infra/redisClient.js';
+import { requestObservabilityMiddleware } from './lib/infra/observability.js';
 import { initRealtime } from './lib/infra/realtime.js';
 import { runJsonBackup } from './lib/infra/backup.js';
 import authRoutes from './routes/auth.js';
@@ -50,6 +51,7 @@ export const errorTracker = createErrorTracker({
 
 app.disable('x-powered-by');
 app.set('trust proxy', 'loopback');
+app.use(requestObservabilityMiddleware());
 app.use(securityHeadersMiddleware());
 app.use(corsMiddleware());
 app.use(express.json({ limit: '2mb' }));
@@ -131,12 +133,14 @@ app.use(errorTracker.middleware);
 const PORT = Number(process.env.PORT) || 5055;
 server.listen(PORT, () => console.log(`Koncept App Backend (PG + Redis + Socket.io) -> http://localhost:${PORT}`));
 
-setInterval(() => {
+const backupTimer = setInterval(() => {
   runJsonBackup({ backupDir: BACKUP_DIR, serviceName: 'app-backend', getSnapshot }).catch((e) => console.error('Backup failed:', e.message));
-}, 6 * 3600e3).unref();
+}, Math.max(60e3, Number(process.env.BACKUP_INTERVAL_MS) || 6 * 3600e3));
+backupTimer.unref();
 
 async function shutdown(sig) {
   console.log(`[app-backend] shutting down (${sig})...`);
+  clearInterval(backupTimer);
   server.closeAllConnections?.();
   server.close();
   await close();

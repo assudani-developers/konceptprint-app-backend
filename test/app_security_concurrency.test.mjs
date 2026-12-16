@@ -32,14 +32,26 @@ const SKIP_REASON = DB_IS_LOCAL || process.env.TEST_DATABASE_URL ? false : 'DATA
 test('Koncept App Backend Security, RBAC, Concurrency & Reliability Suite', { skip: SKIP_REASON }, async (t) => {
   const backupDir = path.join(APP_BACKEND_DIR, 'backups', 'test-run');
   const testRunId = Date.now();
+  process.env.NODE_ENV = 'test';
+  process.env.ADMIN_EMAIL ||= 'admin@konceptprint.in';
+  process.env.ADMIN_LOGIN_ID ||= 'konceptstudio';
+  process.env.ADMIN_PASSWORD ||= 'Admin@123';
+  process.env.DEV_ADMIN_NAME ||= 'Secondary Test Owner';
+  process.env.DEV_ADMIN_LOGIN_ID ||= 'piyushassudani';
+  process.env.DEV_ADMIN_EMAIL ||= 'piyushassudani96@gmail.com';
+  process.env.DEV_ADMIN_PASSWORD ||= '9413879444';
+
   const dbMod = await import('../lib/db.js');
   const seedMod = await import('../lib/seedData.js');
   const redisMod = await import('../lib/infra/redisClient.js');
 
-  await dbMod.loadDb();
-  await dbMod.resetWithSeed(seedMod.buildSeed());
-  await dbMod.close();
-  await redisMod.closeRedis();
+  try {
+    await dbMod.loadDb();
+    await dbMod.resetWithSeed(seedMod.buildSeed());
+  } finally {
+    await dbMod.close().catch(() => {});
+    await redisMod.closeRedis().catch(() => {});
+  }
 
   const proc = spawn(process.execPath, ['server.js'], {
     cwd: APP_BACKEND_DIR,
@@ -557,5 +569,49 @@ test('Koncept App Backend Security, RBAC, Concurrency & Reliability Suite', { sk
     assert.equal(fs.existsSync(full), true);
     const parsed = JSON.parse(zlib.gunzipSync(fs.readFileSync(full)).toString('utf8'));
     assert.equal(parsed.service, 'app-backend');
+  });
+
+  await t.test('7. Cache stampede guard collapses 150 concurrent misses into 1 loader call & /observability tracks latency', async () => {
+    let loaderCalls = 0;
+    const key = `stampede-${Date.now()}`;
+    const results = await Promise.all(
+      Array.from({ length: 150 }, () =>
+        redisMod.getOrLoadWithStampedeGuard(key, 30, async () => {
+          loaderCalls += 1;
+          await wait(25);
+          return { ok: true, count: 150 };
+        })
+      )
+    );
+    assert.equal(loaderCalls, 1);
+    assert.equal(results.every((r) => r?.ok === true && r?.count === 150), true);
+
+    const obsRes = await fetch(`${BASE}/api/workspace/observability`, { headers: AUTH });
+    assert.equal(obsRes.status, 200);
+    const obs = await obsRes.json();
+    assert.ok(obs.latency && typeof obs.latency.overall.p95 === 'number');
+    assert.ok(obs.cache && typeof obs.cache.hits === 'number');
+    assert.ok(obs.queue);
+  });
+
+  await t.test('8. Concurrent GST bill burst issues strictly unique sequential invoice numbers', async () => {
+    const JSON_AUTH = { ...AUTH, 'Content-Type': 'application/json' };
+    const bills = await Promise.all(
+      Array.from({ length: 12 }, (_, idx) =>
+        fetch(`${BASE}/api/workspace/payments`, {
+          method: 'POST',
+          headers: JSON_AUTH,
+          body: JSON.stringify({
+            clientName: `Burst Buyer ${idx + 1}`,
+            billingMode: 'gst',
+            amount: 1180,
+            taxAmount: 180,
+          }),
+        }).then((r) => r.json())
+      )
+    );
+    const numbers = bills.map((b) => b.invoiceNumber).filter(Boolean);
+    assert.equal(numbers.length, 12);
+    assert.equal(new Set(numbers).size, 12);
   });
 });

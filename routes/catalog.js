@@ -3,7 +3,7 @@ import { col, getSettings, insert, findById, update } from '../lib/db.js';
 import { optionalUser } from '../lib/auth.js';
 import { unitPrice, priceView, round2 } from '../lib/pricing.js';
 import { findCoupon, checkCoupon, priceLines } from '../lib/commerce.js';
-import { cacheGet, cacheSet } from '../lib/infra/redisClient.js';
+import { getOrLoadWithStampedeGuard } from '../lib/infra/redisClient.js';
 import { fillSettingsPlaceholders, policyUrlsMap, resolvePolicySlug } from '../lib/policyPage.js';
 
 const r = Router();
@@ -49,58 +49,59 @@ export const withMeta = (p, user) => {
 };
 
 r.get('/settings', async (_req, res) => {
-  const cached = await cacheGet('api:settings');
-  if (cached) return res.json(cached);
-  const s = getSettings();
-  const keys = ['storeName', 'workspaceName', 'workspaceInitials', 'brandColor', 'logoUrl', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'gstRate', 'freeShippingAbove', 'shippingFee', 'businessDiscount', 'resellerDiscount', 'bulkQuoteMin', 'retailEnabled', 'publicWebUrl', 'announcement', 'announcementCode', 'instagram', 'facebook', 'linkedin', 'gstin', 'stats', 'testimonials', 'upiId', 'bankDetails', 'storeState', 'codEnabled', 'codFee', 'codMaxOrder', 'shippingZones', 'prepaidDiscountPct', 'home', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated'];
-  const out = Object.fromEntries(keys.map((k) => [k, s[k]]));
-  await cacheSet('api:settings', out, 60);
+  const out = await getOrLoadWithStampedeGuard('api:settings', 60, async () => {
+    const s = getSettings();
+    const keys = ['storeName', 'workspaceName', 'workspaceInitials', 'brandColor', 'logoUrl', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'gstRate', 'freeShippingAbove', 'shippingFee', 'businessDiscount', 'resellerDiscount', 'bulkQuoteMin', 'retailEnabled', 'publicWebUrl', 'announcement', 'announcementCode', 'instagram', 'facebook', 'linkedin', 'gstin', 'stats', 'testimonials', 'upiId', 'bankDetails', 'storeState', 'codEnabled', 'codFee', 'codMaxOrder', 'shippingZones', 'prepaidDiscountPct', 'home', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated'];
+    return Object.fromEntries(keys.map((k) => [k, s[k]]));
+  });
   res.json(out);
 });
 
 r.get('/categories', async (_req, res) => {
-  const cached = await cacheGet('api:categories');
-  if (cached) return res.json(cached);
-  const products = col('products').filter((p) => p.active);
-  const out = col('categories').filter((c) => c.active).sort((a, b) => a.order - b.order)
-    .map((c) => ({ ...c, count: products.filter((p) => p.categoryId === c.id).length }));
-  await cacheSet('api:categories', out, 60);
+  const out = await getOrLoadWithStampedeGuard('api:categories', 60, async () => {
+    const products = col('products').filter((p) => p.active);
+    return col('categories').filter((c) => c.active).sort((a, b) => a.order - b.order)
+      .map((c) => ({ ...c, count: products.filter((p) => p.categoryId === c.id).length }));
+  });
   res.json(out);
 });
 
 r.get('/products', async (req, res) => {
-  const cacheKey = !req.user ? `api:products:${JSON.stringify(req.query)}` : '';
-  if (cacheKey) {
-    const cached = await cacheGet(cacheKey);
-    if (cached) return res.json(cached);
+  const buildList = () => {
+    const { category, q, featured, corporate, sort, ids } = req.query;
+    let list = col('products').filter((p) => p.active && (req.user ? true : !isHiddenWhenOut(p)));
+    if (category) {
+      const cat = col('categories').find((c) => c.slug === category || c.id === category);
+      list = list.filter((p) => p.categoryId === cat?.id);
+    }
+    if (ids) {
+      const set = new Set(String(ids).split(','));
+      list = list.filter((p) => set.has(p.id));
+    }
+    if (req.query.blank === '1') list = list.filter((p) => p.blankEnabled && p.blankTiers?.length);
+    if (featured === '1') list = list.filter((p) => p.featured);
+    if (corporate === '1') list = list.filter((p) => p.corporate);
+    if (q) {
+      const terms = String(q).toLowerCase().split(/\s+/).filter(Boolean);
+      list = list.filter((p) => {
+        const hay = [p.name, p.short, p.description, p.sku, col('categories').find((c) => c.id === p.categoryId)?.name].join(' ').toLowerCase();
+        return terms.every((t) => hay.includes(t) || hay.includes(t.replace(/s$/, '')));
+      });
+    }
+    const out = list.map((p) => withMeta(p, req.user));
+    if (sort === 'price-asc') out.sort((a, b) => a.lowestUnit - b.lowestUnit);
+    if (sort === 'price-desc') out.sort((a, b) => b.lowestUnit - a.lowestUnit);
+    if (sort === 'popular') out.sort((a, b) => b.reviews - a.reviews || Number(b.featured) - Number(a.featured));
+    if (sort === 'new') out.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+    return out;
+  };
+
+  if (!req.user) {
+    const cacheKey = `api:products:${JSON.stringify(req.query)}`;
+    const cachedOut = await getOrLoadWithStampedeGuard(cacheKey, 60, async () => buildList());
+    return res.json(cachedOut);
   }
-  const { category, q, featured, corporate, sort, ids } = req.query;
-  let list = col('products').filter((p) => p.active && (req.user ? true : !isHiddenWhenOut(p)));
-  if (category) {
-    const cat = col('categories').find((c) => c.slug === category || c.id === category);
-    list = list.filter((p) => p.categoryId === cat?.id);
-  }
-  if (ids) {
-    const set = new Set(String(ids).split(','));
-    list = list.filter((p) => set.has(p.id));
-  }
-  if (req.query.blank === '1') list = list.filter((p) => p.blankEnabled && p.blankTiers?.length);
-  if (featured === '1') list = list.filter((p) => p.featured);
-  if (corporate === '1') list = list.filter((p) => p.corporate);
-  if (q) {
-    const terms = String(q).toLowerCase().split(/\s+/).filter(Boolean);
-    list = list.filter((p) => {
-      const hay = [p.name, p.short, p.description, p.sku, col('categories').find((c) => c.id === p.categoryId)?.name].join(' ').toLowerCase();
-      return terms.every((t) => hay.includes(t) || hay.includes(t.replace(/s$/, '')));
-    });
-  }
-  const out = list.map((p) => withMeta(p, req.user));
-  if (sort === 'price-asc') out.sort((a, b) => a.lowestUnit - b.lowestUnit);
-  if (sort === 'price-desc') out.sort((a, b) => b.lowestUnit - a.lowestUnit);
-  if (sort === 'popular') out.sort((a, b) => b.reviews - a.reviews || Number(b.featured) - Number(a.featured));
-  if (sort === 'new') out.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
-  if (cacheKey) await cacheSet(cacheKey, out, 60);
-  res.json(out);
+  res.json(buildList());
 });
 
 r.get('/products/:slug', (req, res) => {

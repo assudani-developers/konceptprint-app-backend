@@ -30,13 +30,20 @@ const SKIP_REASON = DB_IS_LOCAL || process.env.TEST_DATABASE_URL ? false : 'DATA
 
 test('Showkase-style workspace features', { skip: SKIP_REASON }, async (t) => {
   const runId = Date.now();
+  process.env.NODE_ENV = 'test';
+  process.env.ADMIN_EMAIL ||= 'admin@konceptprint.in';
+  process.env.ADMIN_LOGIN_ID ||= 'konceptstudio';
+  process.env.ADMIN_PASSWORD ||= 'Admin@123';
   const dbMod = await import('../lib/db.js');
   const seedMod = await import('../lib/seedData.js');
   const redisMod = await import('../lib/infra/redisClient.js');
-  await dbMod.loadDb();
-  await dbMod.resetWithSeed(seedMod.buildSeed());
-  await dbMod.close();
-  await redisMod.closeRedis();
+  try {
+    await dbMod.loadDb();
+    await dbMod.resetWithSeed(seedMod.buildSeed());
+  } finally {
+    await dbMod.close().catch(() => {});
+    await redisMod.closeRedis().catch(() => {});
+  }
 
   const proc = spawn(process.execPath, ['server.js'], {
     cwd: APP_BACKEND_DIR,

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildNewProduct, buildProductBatch } from './routes/workspace.js';
+import { buildNewProduct, buildProductBatch } from '../routes/workspace.js';
 
 const categories = [{ id: 'cat-gifts', active: true }];
 
