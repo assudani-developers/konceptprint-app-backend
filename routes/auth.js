@@ -304,8 +304,8 @@ r.post('/forgot-password', otpLimiter, async (req, res) => {
     });
     const m = await sendEmail({
       to: targetEmail,
-      subject: `${otp} — Koncept Print password reset`,
-      text: `Use code ${otp} within 15 minutes to reset your Koncept Print password.`,
+      subject: `${otp} — FlowKase password reset`,
+      text: `Use code ${otp} within 15 minutes to reset your FlowKase password.`,
     });
     mailDelivered = !!m.delivered;
     if (process.env.NODE_ENV === 'test') testOtp = otp;

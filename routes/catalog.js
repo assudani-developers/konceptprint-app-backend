@@ -116,7 +116,7 @@ r.get('/products/:slug', (req, res) => {
 r.get('/reviews', (_req, res) => {
   const list = col('reviews').filter((x) => x.status === 'approved').slice(0, 40)
     .map(({ id, productId, productName, name, role, rating, title, text, verified, createdAt }) => ({
-      id, productId, productName: productName || 'Koncept Print Studio', name, role, rating, title, text, verified, createdAt,
+      id, productId, productName: productName || 'FlowKase Studio', name, role, rating, title, text, verified, createdAt,
     }));
   const count = list.length;
   const average = count ? Math.round((list.reduce((a, x) => a + x.rating, 0) / count) * 10) / 10 : 0;
@@ -133,7 +133,7 @@ r.post('/reviews', (req, res) => {
   const status = getSettings().autoApproveReviews ? 'approved' : 'pending';
   const review = insert('reviews', {
     productId: prod?.id || null,
-    productName: prod?.name || 'Koncept Print Studio',
+    productName: prod?.name || 'FlowKase Studio',
     userId: req.user?.id || null,
     name,
     role: String(req.body.role || req.user?.company || '').trim().slice(0, 80),
@@ -183,8 +183,8 @@ r.get('/policies', (req, res) => {
     policyUpdated: s.policyUpdated || '2026-12-14',
     urls,
     seller: {
-      legalName: s.legalName || s.storeName || 'Koncept Print',
-      storeName: s.storeName || s.workspaceName || 'Koncept Print',
+      legalName: s.legalName && !/koncept\s*print/i.test(s.legalName) ? s.legalName : 'FlowKase',
+      storeName: (s.storeName || s.workspaceName) && !/koncept\s*print/i.test(s.storeName || s.workspaceName || '') ? (s.storeName || s.workspaceName) : 'FlowKase',
       email: s.email || '',
       phone: s.phone || '',
       address: s.address || '',

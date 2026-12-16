@@ -349,7 +349,7 @@ r.patch('/:slug', async (req, res) => {
   if (!staff && Array.isArray(b.shortlist) && ['sent', 'approved'].includes(sc.quoteStatus)) delete b.shortlist;
   if (!staff && b.quoteStatus && !['approved', 'changes_requested'].includes(b.quoteStatus)) delete b.quoteStatus;
   const patch = {};
-  for (const k of ['title', 'clientName', 'company', 'phone', 'email', 'budgetLabel', 'notes', 'poNumber', 'approvedBy', 'clientMessage', 'approvalNote', 'chargesLabel', 'quoteTerms', 'customerId']) {
+  for (const k of ['title', 'clientName', 'company', 'phone', 'email', 'budgetLabel', 'notes', 'poNumber', 'approvedBy', 'clientMessage', 'approvalNote', 'chargesLabel', 'quoteTerms', 'customerId', 'deadline']) {
     if (k in b) patch[k] = s(b[k], k === 'quoteTerms' ? 2000 : 1000);
   }
   if ('clientGstin' in b) patch.clientGstin = s(b.clientGstin, 20).toUpperCase();
@@ -446,6 +446,7 @@ r.patch('/:slug', async (req, res) => {
   if (b.submitShortlist === true) patch.shortlistSubmittedAt = new Date().toISOString();
   if ('discountPct' in b) patch.discountPct = Math.max(0, Math.min(50, Number(b.discountPct) || 0));
   if (Array.isArray(b.productIds)) patch.productIds = b.productIds.map((x) => s(x, 60)).filter(Boolean);
+  if (Array.isArray(b.giftBoxIds)) patch.giftBoxIds = b.giftBoxIds.map((x) => s(x, 60)).filter(Boolean);
   if (b.customPrices && typeof b.customPrices === 'object') patch.customPrices = b.customPrices;
   if (['draft', 'sent', 'approved', 'changes_requested'].includes(b.quoteStatus)) {
     patch.quoteStatus = b.quoteStatus;

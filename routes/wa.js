@@ -53,7 +53,7 @@ function waConfig() {
   return {
     enabled: cur.enabled !== false,
     businessNumber: cur.businessNumber || waWeb.getStatus().phone || '',
-    welcomeReply: cur.welcomeReply || 'Hi! Thanks for messaging Koncept Print. Share your budget & qty and we will send a curated proposal board right away.',
+    welcomeReply: cur.welcomeReply || 'Hi! Thanks for messaging FlowKase. Share your budget & qty and we will send a curated proposal board right away.',
     triggers: Array.isArray(cur.triggers) ? cur.triggers : [],
   };
 }
@@ -65,21 +65,21 @@ function ensureWaSeeded() {
       name: 'client_board_invite',
       category: 'PROPOSAL',
       body: 'Hi {{1}}, we curated a private corporate gifting & print proposal for {{2}}. Browse MOQs and approve your quote here: {{3}}',
-      footer: 'Koncept Print Studio',
+      footer: 'FlowKase Studio',
     });
     insert('waTemplates', {
       id: 'tpl-quote',
       name: 'quote_ready_alert',
       category: 'QUOTE',
       body: 'Hello {{1}}, your custom quote {{2}} is ready for review. Open your link to approve mockups or submit PO.',
-      footer: 'Koncept Print B2B Desk',
+      footer: 'FlowKase B2B Desk',
     });
     insert('waTemplates', {
       id: 'tpl-dispatch',
       name: 'order_dispatch_update',
       category: 'DISPATCH',
       body: 'Good news {{1}}! Order {{2}} has been dispatched via {{3}} (AWB: {{4}}).',
-      footer: 'Koncept Print Logistics',
+      footer: 'FlowKase Logistics',
     });
   }
 }

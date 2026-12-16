@@ -75,11 +75,13 @@ app.use('/fonts', express.static(path.join(__dirname, 'public', 'fonts'), {
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
   },
 }));
+app.get('/favicon.png', (_req, res) => res.sendFile(path.join(__dirname, 'public', 'favicon.png')));
+app.get('/favicon.ico', (_req, res) => res.sendFile(path.join(__dirname, 'public', 'favicon.png')));
 if (fs.existsSync(SHARED_UPLOADS)) {
   app.use('/uploads', express.static(SHARED_UPLOADS, staticOpts));
 }
 
-app.get('/', (_req, res) => res.json({ service: 'Koncept Print App Backend', health: '/api/health' }));
+app.get('/', (_req, res) => res.json({ service: 'FlowKase Studio API', health: '/api/health' }));
 app.get('/showcase/:slug', renderShowcasePage);
 app.get('/board/:slug', renderShowcasePage);
 app.get('/invoice/:id', renderInvoicePage);

@@ -2258,7 +2258,45 @@ r.post('/stock-moves', async (req, res, next) => {
   }
 });
 
-// ---- Products: list for the team, edit ----
+// ---- Products: list for the team, export CSV/PDF, edit ----
+const csvCell = (v) => {
+  const s = String(v ?? '').replace(/\r?\n/g, ' ');
+  return /[",]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+};
+r.get('/products/export-csv', (_req, res) => {
+  const cats = Object.fromEntries(col('categories').map((c) => [c.id, c.name]));
+  const list = col('products').slice().sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+  const header = ['name', 'category', 'minQty', 'price', 'sku', 'short', 'description', 'unit', 'stock', 'gstStock', 'nonGstStock', 'image', 'active'];
+  const rows = [header.join(',')];
+  for (const p of list) {
+    const tiers = Array.isArray(p.tiers) ? [...p.tiers].sort((a, b) => a.min - b.min) : [];
+    const moq = tiers[0]?.min || p.minQty || 1;
+    const price = tiers[0]?.price ?? 0;
+    const gst = p.gstStock != null ? Math.max(0, Math.floor(num(p.gstStock, 0))) : Math.max(0, Math.floor(num(p.stock, 0)));
+    const nonGst = Math.max(0, Math.floor(num(p.nonGstStock, 0)));
+    rows.push([
+      p.name || '',
+      cats[p.categoryId] || p.categoryId || 'General',
+      moq,
+      price,
+      p.sku || '',
+      p.short || '',
+      p.description || '',
+      p.unitLabel || 'pcs',
+      gst + nonGst,
+      gst,
+      nonGst,
+      p.images?.[0] || '',
+      p.active !== false ? 'true' : 'false',
+    ].map(csvCell).join(','));
+  }
+  res.json({ ok: true, count: list.length, filename: 'flowkase-products.csv', csv: rows.join('\n') });
+});
+r.get('/products/pdf-link', async (req, res) => {
+  const { noteLinkToken } = await import('../lib/notePages.js');
+  const base = `${req.headers['x-forwarded-proto'] || req.protocol}://${req.headers['x-forwarded-host'] || req.get('host')}`;
+  res.json({ url: `${base}/note/catalogue/all?t=${encodeURIComponent(noteLinkToken('catalogue', 'all'))}` });
+});
 r.get('/products', (req, res) => {
   const managers = canSeeCosts(req.staff);
   let list = col('products').map((p) => workspaceProduct(p, managers));
