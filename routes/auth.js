@@ -380,6 +380,58 @@ r.post('/wishlist/:productId', requireUser, (req, res) => {
   res.json([...list]);
 });
 
+// ---------- Cart synced per account ----------
+// The cart follows the login, so the same account sees the same cart on web, Android and iPhone.
+// Works for shopper accounts (users) and team/owner logins (admins).
+async function cartOwner(req) {
+  const t = readTokenFromReq(req);
+  if (!t || (await isTokenRevoked(t.jti))) return null;
+  if (t.role === 'staff') {
+    const a = staffForToken(t) && col('admins').find((x) => x.id === t.sub);
+    return a ? { coll: 'admins', rec: a } : null;
+  }
+  if (t.role === 'customer') {
+    const u = findById('users', t.sub);
+    return u && u.active !== false ? { coll: 'users', rec: u } : null;
+  }
+  return null;
+}
+
+const plainObj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : null);
+function cleanCart(list) {
+  if (!Array.isArray(list)) return [];
+  return list.slice(0, 100).flatMap((l) => {
+    const productId = String(l?.productId ?? '').trim().slice(0, 100);
+    const qty = Math.floor(Number(l?.qty));
+    if (!productId || !Number.isFinite(qty) || qty < 1) return [];
+    const selections = Object.fromEntries(
+      Object.entries(plainObj(l.selections) || {}).slice(0, 50).map(([k, v]) => [String(k).slice(0, 100), String(v ?? '').slice(0, 300)]),
+    );
+    const rawSizes = plainObj(l.sizes);
+    const sizes = rawSizes
+      ? Object.fromEntries(Object.entries(rawSizes).slice(0, 50).map(([k, v]) => [String(k).slice(0, 50), Math.max(0, Math.floor(Number(v) || 0))]))
+      : null;
+    const artwork = plainObj(l.artwork) || { type: 'later' };
+    return [{ productId, qty: Math.min(qty, 1000000), mode: String(l.mode || 'print').slice(0, 30), selections, sizes, artwork }];
+  });
+}
+
+r.get('/cart', async (req, res) => {
+  const owner = await cartOwner(req);
+  if (!owner) return res.status(401).json({ error: 'Please log in to continue.' });
+  res.json({ cart: Array.isArray(owner.rec.cart) ? owner.rec.cart : [], cartUpdatedAt: owner.rec.cartUpdatedAt || null });
+});
+
+r.put('/cart', async (req, res) => {
+  const owner = await cartOwner(req);
+  if (!owner) return res.status(401).json({ error: 'Please log in to continue.' });
+  if (JSON.stringify(req.body?.cart ?? []).length > 500000) return res.status(413).json({ error: 'Cart is too large.' });
+  const cart = cleanCart(req.body?.cart);
+  const cartUpdatedAt = new Date().toISOString();
+  update(owner.coll, owner.rec.id, { cart, cartUpdatedAt });
+  res.json({ cart, cartUpdatedAt });
+});
+
 function anonymizeUserAccount(user) {
   const archivedAt = new Date().toISOString();
   const tombstoneEmail = `deleted-${user.id}@deleted.invalid`;
@@ -392,6 +444,7 @@ function anonymizeUserAccount(user) {
     gstin: '',
     addresses: [],
     wishlist: [],
+    cart: [],
     twoFactorEnabled: false,
     active: false,
     deletedAt: archivedAt,
