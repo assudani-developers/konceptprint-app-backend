@@ -50,10 +50,14 @@ function recentWaActivity(limit = 60) {
 
 function waConfig() {
   const cur = getRoot('whatsapp') || {};
+  const rawWelcome = String(cur.welcomeReply || '').trim();
+  const welcomeReply = !rawWelcome
+    ? 'Hi! Thanks for messaging FlowKase. Share your budget & qty and we will send a curated proposal board right away.'
+    : rawWelcome.replace(/Koncept Print/gi, 'FlowKase');
   return {
     enabled: cur.enabled !== false,
     businessNumber: cur.businessNumber || waWeb.getStatus().phone || '',
-    welcomeReply: cur.welcomeReply || 'Hi! Thanks for messaging FlowKase. Share your budget & qty and we will send a curated proposal board right away.',
+    welcomeReply,
     triggers: Array.isArray(cur.triggers) ? cur.triggers : [],
   };
 }
@@ -104,14 +108,16 @@ function findOrCreateContact(phoneRaw, nameFallback = '') {
   return contact;
 }
 
-async function runAutoReply(contact, inboundText) {
+async function runAutoReply(contact, inboundText, originBase = '') {
   const cfg = waConfig();
   if (!cfg.enabled) return null;
   const txt = String(inboundText || '').toLowerCase();
   const triggers = (cfg.triggers || []).filter((t) => t.active !== false && t.keyword);
   const matched = triggers.find((t) => txt.includes(String(t.keyword).toLowerCase()));
+  const base = String(originBase || getSettings().publicWebUrl || '').trim().replace(/\/+$/, '');
+  const boardUrl = matched?.showcaseSlug ? (base ? `${base}/board/${matched.showcaseSlug}` : `/board/${matched.showcaseSlug}`) : '';
   const replyBody = matched
-    ? `${matched.reply}${matched.showcaseSlug ? `\nView board: /board/${matched.showcaseSlug}` : ''}`
+    ? `${matched.reply}${boardUrl ? `\nView board: ${boardUrl}` : ''}`
     : (col('waMessages').filter((m) => m.contactId === contact.id && m.direction === 'inbound').length <= 1 ? cfg.welcomeReply : '');
   if (!replyBody) return null;
 
@@ -666,7 +672,8 @@ export function createWaRouter() {
       initiatedBy: contact.name,
       contactId: contact.id,
     });
-    const autoReply = await runAutoReply(contact, text);
+    const originBase = `${req.headers['x-forwarded-proto'] || req.protocol}://${req.headers['x-forwarded-host'] || req.get('host')}`;
+    const autoReply = await runAutoReply(contact, text, originBase);
     res.json({ ok: true, inbound, autoReply });
   });
 

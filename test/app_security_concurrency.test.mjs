@@ -647,4 +647,23 @@ test('Koncept App Backend Security, RBAC, Concurrency & Reliability Suite', { sk
     const blockedImg = await fetch(`${BASE}/api/img?u=${encodeURIComponent('https://evil.example.com/a.png')}`);
     assert.equal(blockedImg.status, 403);
   });
+
+  await t.test('10. WhatsApp Assistant NLP skips filler words like "it to" & normalizes Auto-Reply brand', async () => {
+    const { parseAssistantCommand } = await import('../lib/waAssistant.js');
+    const cats = [
+      { id: 'c1', name: 'Packaging For Gift Sets', slug: 'packaging-for-gift-sets' },
+      { id: 'c2', name: 'A5 Notebooks', slug: 'a5-notebooks' },
+    ];
+    const parsed = parseAssistantCommand('make a link for custom diary and range for 100 to 200 and send it to 9413879444 directly', cats);
+    assert.equal(parsed.clientName, '');
+    assert.equal(parsed.phone, '919413879444');
+    assert.equal(parsed.minPrice, 100);
+    assert.equal(parsed.maxPrice, 200);
+    assert.equal(parsed.category?.id, 'c2');
+
+    const bootRes = await fetch(`${BASE}/api/wa/bootstrap`, { headers: AUTH });
+    assert.equal(bootRes.status, 200);
+    const boot = await bootRes.json();
+    assert.ok(!/Koncept Print/i.test(boot.settings?.welcomeReply || ''));
+  });
 });

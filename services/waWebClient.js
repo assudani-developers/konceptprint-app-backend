@@ -248,8 +248,10 @@ class WaWebManager {
     client.on('message', async (msg) => {
       try {
         if (!msg || msg.fromMe || msg.isStatus || String(msg.from || '').endsWith('@g.us')) return;
-        const phone = String(msg.from || '').replace(/@.*$/, '');
         const contactInfo = await msg.getContact().catch(() => null);
+        const rawNumber = contactInfo?.number || String(msg.from || '').replace(/@.*$/, '');
+        const phone = cleanPhone(rawNumber);
+        if (!phone || phone.length < 10) return;
         const pushname = contactInfo?.pushname || contactInfo?.name || '';
         const text = msg.body || (msg.hasMedia ? `[${msg.type || 'media'}]` : '');
         await this._onInbound?.({ phone, pushname, text, wamid: msg.id?._serialized || `ww.${Date.now()}` });
