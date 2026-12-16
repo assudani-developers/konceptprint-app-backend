@@ -64,10 +64,36 @@ const staticOpts = {
   setHeaders: (res) => {
     res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; media-src 'self'");
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
   },
 };
 app.use('/uploads', express.static(UPLOAD_DIR, staticOpts));
+
+const ALLOWED_IMG_HOSTS = new Set(['konceptwebsite.piyushassudani.in', 'res.cloudinary.com', 'konceptapp.piyushassudani.in']);
+app.get('/api/img', async (req, res) => {
+  try {
+    const raw = String(req.query.u || '').trim();
+    if (!raw) return res.status(400).end();
+    const u = new URL(raw);
+    if (!['https:', 'http:'].includes(u.protocol) || !ALLOWED_IMG_HOSTS.has(u.hostname.toLowerCase())) {
+      return res.status(403).end();
+    }
+    const upstream = await fetch(u.toString(), { signal: AbortSignal.timeout(8000) });
+    if (!upstream.ok) return res.status(upstream.status).end();
+    const ct = upstream.headers.get('content-type') || 'image/webp';
+    if (!ct.toLowerCase().startsWith('image/')) return res.status(415).end();
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    if (buf.length > 8 * 1024 * 1024) return res.status(413).end();
+    res.setHeader('Content-Type', ct);
+    res.setHeader('Cache-Control', 'public, max-age=604800');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    return res.send(buf);
+  } catch {
+    return res.status(502).end();
+  }
+});
 app.use('/board-assets', express.static(path.join(__dirname, 'public', 'board'), { maxAge: '1h' }));
 app.use('/fonts', express.static(path.join(__dirname, 'public', 'fonts'), {
   maxAge: '30d',

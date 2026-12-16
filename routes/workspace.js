@@ -329,8 +329,19 @@ export function productExtras(b = {}, { canSeeCosts: managers = true } = {}) {
   if (b.tags != null) out.tags = list(b.tags, 40, 20);
   if (b.replyCodes != null) out.replyCodes = list(b.replyCodes, 20, 10).map((x) => x.toUpperCase().replace(/\s+/g, ''));
   if (b.brandingMethods != null) out.brandingMethods = list(b.brandingMethods, 60, 20);
-  for (const [k, n] of [['brand', 80], ['model', 60], ['hsn', 12], ['rackShelf', 60], ['size', 80], ['weight', 40], ['material', 80], ['cartonWeight', 40], ['packaging', 120], ['sampleLocation', 120], ['internalNotes', 1500], ['driveFolder', 500], ['videoUrl', 500], ['mockupImage', 500]]) {
+  for (const [k, n] of [['brand', 80], ['model', 60], ['hsn', 12], ['rackShelf', 60], ['size', 80], ['weight', 40], ['material', 80], ['cartonWeight', 40], ['packaging', 120], ['sampleLocation', 120], ['internalNotes', 1500], ['videoUrl', 500], ['mockupImage', 500]]) {
     if (b[k] != null) out[k] = str(b[k], n);
+  }
+  if (Array.isArray(b.sampleParts)) out.sampleParts = b.sampleParts.map((x) => str(x, 60)).filter(Boolean).slice(0, 30);
+  if (Array.isArray(b.variants)) {
+    out.variants = b.variants.slice(0, 40).map((v) => ({
+      id: str(v?.id, 60) || code('VAR'),
+      name: str(v?.name, 80),
+      sku: str(v?.sku, 60),
+      price: v?.price === '' || v?.price == null ? null : Math.max(0, num(v.price, 0)),
+      stock: v?.stock === '' || v?.stock == null ? 0 : Math.max(0, Math.floor(num(v.stock, 0))),
+      image: str(v?.image, 500),
+    })).filter((v) => v.name);
   }
   if (b.mrp != null) out.mrp = b.mrp === '' ? null : Math.max(0, num(b.mrp, 0));
   if (b.gstRate != null) out.gstRate = b.gstRate === '' ? null : Math.max(0, Math.min(40, num(b.gstRate, 0)));
@@ -1497,7 +1508,19 @@ r.delete('/categories/:id', (req, res) => {
 // ---- Products ----
 r.post('/products', optionalUser, (req, res) => {
   if (!canSeeCosts(req.staff) && req.body) { delete req.body.supplierId; delete req.body.supplierPrice; }
-  const result = buildNewProduct(req.body || {});
+  const body = { ...(req.body || {}) };
+  const newCatName = str(body.newCategoryName, 80);
+  if (newCatName) {
+    const existing = col('categories').find((c) => c.name.toLowerCase() === newCatName.toLowerCase());
+    if (existing) {
+      body.categoryId = existing.id;
+    } else {
+      const slug = slugify(newCatName) || `cat-${Date.now().toString(36)}`;
+      const createdCat = insert('categories', { name: newCatName, slug, active: true, order: col('categories').length + 1 });
+      body.categoryId = createdCat.id;
+    }
+  }
+  const result = buildNewProduct(body);
   if (result.error) return res.status(400).json({ error: result.error });
 
   const product = insert('products', result.product);
@@ -2326,7 +2349,11 @@ r.patch('/products/:id', (req, res) => {
     if (sku && col('products').some((x) => x.id !== p.id && String(x.sku || '').toLowerCase() === sku.toLowerCase())) return res.status(409).json({ error: 'That SKU is already in use.' });
     if (sku) patch.sku = sku;
   }
-  if (b.categoryId != null) {
+  if (b.newCategoryName && str(b.newCategoryName, 80)) {
+    const cn = str(b.newCategoryName, 80);
+    const ex = col('categories').find((c) => c.name.toLowerCase() === cn.toLowerCase());
+    patch.categoryId = ex ? ex.id : insert('categories', { name: cn, slug: slugify(cn) || `cat-${Date.now().toString(36)}`, active: true, order: col('categories').length + 1 }).id;
+  } else if (b.categoryId != null) {
     if (!col('categories').some((c) => c.id === b.categoryId)) return res.status(400).json({ error: 'Pick a valid category.' });
     patch.categoryId = b.categoryId;
   }
@@ -2377,6 +2404,15 @@ r.patch('/products/:id', (req, res) => {
   const updated = update('products', p.id, patch);
   logActivity('Product updated', updated.name, updated.sku, '', staffName(req));
   res.json(workspaceProduct(updated, canSeeCosts(req.staff)));
+});
+
+r.delete('/products/:id', (req, res) => {
+  if (!canSeeCosts(req.staff)) return res.status(403).json({ error: 'Only owners, admins and managers can delete products.' });
+  const p = findById('products', req.params.id);
+  if (!p) return res.status(404).json({ error: 'Product not found' });
+  remove('products', p.id);
+  logActivity('Product deleted', p.name, p.sku || '', '', staffName(req));
+  res.json({ ok: true });
 });
 
 // ---- Catalogue links: public links per kind of product (Diaries, Pens, Diwali gifts…) ----

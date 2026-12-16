@@ -614,4 +614,37 @@ test('Koncept App Backend Security, RBAC, Concurrency & Reliability Suite', { sk
     assert.equal(numbers.length, 12);
     assert.equal(new Set(numbers).size, 12);
   });
+
+  await t.test('9. Personal product link /p/:slug, CSV/PDF exports & image proxy allowlist work cleanly', async () => {
+    const prodsRes = await fetch(`${BASE}/api/products`);
+    assert.equal(prodsRes.status, 200);
+    const prods = await prodsRes.json();
+    assert.ok(Array.isArray(prods) && prods.length > 0);
+    const first = prods[0];
+
+    const pPage = await fetch(`${BASE}/p/${encodeURIComponent(first.slug)}`);
+    assert.equal(pPage.status, 200);
+    const html = await pPage.text();
+    assert.ok(html.includes('Flow'));
+    assert.ok(html.includes('og:image'));
+    assert.ok(html.includes('/favicon.png'));
+
+    const csvRes = await fetch(`${BASE}/api/workspace/products/export-csv`, { headers: AUTH });
+    assert.equal(csvRes.status, 200);
+    const csvBody = await csvRes.json();
+    assert.ok(csvBody.csv.startsWith('name,category,minQty,price'));
+
+    const pdfLinkRes = await fetch(`${BASE}/api/workspace/products/pdf-link`, { headers: AUTH });
+    assert.equal(pdfLinkRes.status, 200);
+    const { url } = await pdfLinkRes.json();
+    assert.ok(url.includes('/note/catalogue/all?t='));
+    const pdfRes = await fetch(url);
+    assert.equal(pdfRes.status, 200);
+    const pdfHtml = await pdfRes.text();
+    assert.ok(pdfHtml.includes('Product Catalogue'));
+    assert.ok(pdfHtml.includes('Print / Save PDF'));
+
+    const blockedImg = await fetch(`${BASE}/api/img?u=${encodeURIComponent('https://evil.example.com/a.png')}`);
+    assert.equal(blockedImg.status, 403);
+  });
 });
