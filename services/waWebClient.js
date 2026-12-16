@@ -7,6 +7,19 @@ import QRCode from 'qrcode';
 const { Client, LocalAuth, MessageMedia } = pkg;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const AUTH_DIR = path.join(__dirname, '..', '.wwebjs_auth');
+const CLIENT_ID = 'koncept-app';
+const CHROME_USER_AGENT =
+  'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const STALE_INIT_MS = 95_000;
+
+function clearStaleProfileLocks() {
+  const sessionDir = path.join(AUTH_DIR, `session-${CLIENT_ID}`);
+  for (const name of ['SingletonLock', 'SingletonCookie', 'SingletonSocket', 'DevToolsActivePort']) {
+    try {
+      fs.rmSync(path.join(sessionDir, name), { force: true });
+    } catch {}
+  }
+}
 
 function detectChromeExecutable() {
   const candidates = [
@@ -83,24 +96,40 @@ class WaWebManager {
     if (onEvent) this._onEvent = onEvent;
 
     if (this.client && ['initializing', 'qr_ready', 'authenticated', 'connected'].includes(this.state.status)) {
-      return this.getStatus();
+      const elapsed = Date.now() - new Date(this.state.updatedAt || 0).getTime();
+      const staleInit = this.state.status === 'initializing' && elapsed > STALE_INIT_MS;
+      if (!staleInit) return this.getStatus();
     }
+
+    if (this.client) {
+      const prev = this.client;
+      this.client = null;
+      await prev.destroy().catch(() => {});
+    }
+    clearStaleProfileLocks();
 
     const executablePath = detectChromeExecutable();
     this._setState({ status: 'initializing', qrDataUrl: null, error: null });
     this._recordEvent('browser_starting', 'WhatsApp Web browser starting', executablePath ? 'Headless Chrome launching for QR link' : 'Starting bundled browser', { status: 'initializing' });
 
     const client = new Client({
-      authStrategy: new LocalAuth({ clientId: 'koncept-app', dataPath: AUTH_DIR }),
+      authStrategy: new LocalAuth({ clientId: CLIENT_ID, dataPath: AUTH_DIR }),
+      webVersionCache: { type: 'none' },
+      userAgent: CHROME_USER_AGENT,
+      deviceName: 'FlowKase Studio',
+      browserName: 'Chrome',
+      authTimeoutMs: 60000,
+      qrMaxRetries: 4,
       puppeteer: {
         headless: true,
         ...(executablePath ? { executablePath } : {}),
-        args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
+        args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--no-first-run', '--disable-extensions'],
       },
     });
     this.client = client;
 
     client.on('qr', async (qr) => {
+      if (this.client !== client) return;
       try {
         const qrDataUrl = await QRCode.toDataURL(qr, { width: 320, margin: 2 });
         this._setState({ status: 'qr_ready', qrDataUrl, error: null });
@@ -112,11 +141,13 @@ class WaWebManager {
     });
 
     client.on('authenticated', () => {
+      if (this.client !== client) return;
       this._setState({ status: 'authenticated', qrDataUrl: null, error: null });
       this._recordEvent('authenticated', 'QR scanned, syncing WhatsApp chats', 'Phone linked with WhatsApp Web browser', { status: 'authenticated' });
     });
 
     client.on('ready', () => {
+      if (this.client !== client) return;
       const info = client.info || {};
       this._setState({
         status: 'connected',
@@ -129,12 +160,17 @@ class WaWebManager {
     });
 
     client.on('auth_failure', (msg) => {
+      if (this.client === client) this.client = null;
+      client.destroy().catch(() => {});
+      clearStaleProfileLocks();
       this._setState({ status: 'error', qrDataUrl: null, error: String(msg || 'Authentication failed') });
       this._recordEvent('session_error', 'WhatsApp Web auth failed', String(msg || 'Authentication failed'), { status: 'error' });
     });
 
     client.on('disconnected', (reason) => {
-      this.client = null;
+      if (this.client === client) this.client = null;
+      client.destroy().catch(() => {});
+      clearStaleProfileLocks();
       this._setState({ status: 'disconnected', qrDataUrl: null, phone: '', pushname: '', error: String(reason || '') || null });
       this._recordEvent('session_disconnected', 'WhatsApp Web disconnected', String(reason || 'Session closed'), { status: 'disconnected' });
     });
@@ -150,8 +186,10 @@ class WaWebManager {
       } catch {}
     });
 
-    client.initialize().catch((err) => {
-      this.client = null;
+    client.initialize().catch(async (err) => {
+      await client.destroy().catch(() => {});
+      clearStaleProfileLocks();
+      if (this.client === client) this.client = null;
       const errMsg = err?.message || 'Could not launch WhatsApp Web browser';
       this._setState({ status: 'error', qrDataUrl: null, error: errMsg });
       this._recordEvent('session_error', 'WhatsApp Web browser failed', errMsg, { status: 'error' });
@@ -170,6 +208,7 @@ class WaWebManager {
         try { await c.destroy(); } catch {}
       }
     }
+    clearStaleProfileLocks();
     if (wipeAuth) {
       try { fs.rmSync(AUTH_DIR, { recursive: true, force: true }); } catch {}
     }

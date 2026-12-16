@@ -24,6 +24,7 @@ import customerRoutes from './routes/customers.js';
 import workspaceRoutes from './routes/workspace.js';
 import { requireStaff } from './lib/auth.js';
 import { createWaRouter, createWaWebhookRouter } from './routes/wa.js';
+import { waWeb } from './services/waWebClient.js';
 import uploadRoutes, { UPLOAD_DIR } from './routes/uploads.js';
 import { renderShowcasePage } from './lib/showcasePage.js';
 import { renderInvoicePage } from './lib/invoicePage.js';
@@ -141,6 +142,7 @@ backupTimer.unref();
 async function shutdown(sig) {
   console.log(`[app-backend] shutting down (${sig})...`);
   clearInterval(backupTimer);
+  await waWeb.disconnect({ wipeAuth: false }).catch(() => {});
   server.closeAllConnections?.();
   server.close();
   await close();
