@@ -1701,13 +1701,16 @@ const SHARED_UPLOADS_DIR = path.join(HERE, '..', '..', 'website-backend', 'uploa
 const photoUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 8 * 1024 * 1024 } });
 export function localImagePath(src) {
   const s = String(src || '');
-  if (/^https?:\/\//i.test(s)) return s;
-  const m = s.match(/^\/uploads\/([\w.\-/]+)$/);
-  if (!m || m[1].includes('..')) return '';
-  for (const dir of [UPLOAD_DIR, SHARED_UPLOADS_DIR]) {
-    const f = path.join(dir, m[1]);
-    if (f.startsWith(dir) && fs.existsSync(f)) return f;
+  const websiteOrigin = (process.env.WEBSITE_API_URL || 'https://konceptwebsite.piyushassudani.in').replace(/\/$/, '');
+  const stripped = s.startsWith(`${websiteOrigin}/uploads/`) ? s.slice(websiteOrigin.length) : s;
+  const m = stripped.match(/^\/uploads\/([\w.\-/]+)$/);
+  if (m && !m[1].includes('..')) {
+    for (const dir of [UPLOAD_DIR, SHARED_UPLOADS_DIR]) {
+      const f = path.join(dir, m[1]);
+      if (f.startsWith(dir) && fs.existsSync(f)) return f;
+    }
   }
+  if (/^https?:\/\//i.test(s)) return s;
   return '';
 }
 function runPhotoMatch(queryFile, products) {
