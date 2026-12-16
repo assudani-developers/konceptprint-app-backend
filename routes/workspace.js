@@ -1058,10 +1058,78 @@ r.post('/payments/:id/receive', (req, res) => {
   const amount = round2(num(req.body.amount, 0));
   if (!(amount > 0)) return res.status(400).json({ error: 'Enter the amount received.' });
   if (amount > cur.balance + 0.01) return res.status(400).json({ error: `Only ${cur.balance} is left to receive on this invoice.` });
-  const receipt = { id: code('RC'), amount, method: str(req.body.method || 'UPI / Bank Transfer', 40), at: isoOrEmpty(req.body.date) || new Date().toISOString(), ref: str(req.body.ref, 80), by: staffName(req) };
+  const receipt = { id: code('RC'), amount, method: str(req.body.method || 'UPI / Bank Transfer', 40), at: isoOrEmpty(req.body.date) || new Date().toISOString(), ref: str(req.body.ref, 80), note: str(req.body.note, 200), by: staffName(req) };
   const updated = update('payments', inv.id, { receipts: [...cur.receipts, receipt], status: 'active' });
+  upsertRowDirect('payments', updated).catch(() => {});
   logActivity('Payment received', `${amount}`, inv.invoiceNumber, inv.clientName, staffName(req));
   res.json(invoiceOut(updated));
+});
+
+// Record payment against an order number (set off against unpaid invoices oldest first).
+r.post('/payments/record-against-order', (req, res) => {
+  const orderNumber = str(req.body.orderNumber, 60);
+  const amount = round2(num(req.body.amount, 0));
+  if (!orderNumber) return res.status(400).json({ error: 'Choose an order.' });
+  if (!(amount > 0)) return res.status(400).json({ error: 'Enter the amount received.' });
+  const method = str(req.body.method || 'Bank transfer', 40);
+  const at = isoOrEmpty(req.body.date) || new Date().toISOString();
+  const ref = str(req.body.ref, 80);
+  const note = str(req.body.note, 200);
+  const matches = col('payments')
+    .map(invoiceOut)
+    .filter((inv) => inv.orderNumber && inv.orderNumber.toLowerCase() === orderNumber.toLowerCase() && inv.payStatus !== 'cancelled' && inv.balance > 0)
+    .sort((a, b) => new Date(a.invoiceDate || a.createdAt || 0) - new Date(b.invoiceDate || b.createdAt || 0));
+
+  if (!matches.length) {
+    return res.status(404).json({ error: `No unpaid invoices found for ${orderNumber}. Create an invoice for that order first.` });
+  }
+
+  let left = amount;
+  const updatedList = [];
+  for (const inv of matches) {
+    if (left <= 0.009) break;
+    const apply = round2(Math.min(left, inv.balance));
+    if (apply <= 0) continue;
+    const receipt = { id: code('RC'), amount: apply, method, at, ref, note, by: staffName(req) };
+    const updated = update('payments', inv.id, { receipts: [...inv.receipts, receipt], status: 'active' });
+    upsertRowDirect('payments', updated).catch(() => {});
+    updatedList.push(invoiceOut(updated));
+    left = round2(left - apply);
+  }
+  logActivity('Order payment recorded', `${amount - left} (${orderNumber})`, ref || method, matches[0]?.clientName || orderNumber, staffName(req));
+  res.json({ applied: round2(amount - left), unapplied: left, updated: updatedList });
+});
+
+// Match pasted bank statement lines against unpaid invoices by amount / UTR / client name.
+r.post('/payments/bank-match', (req, res) => {
+  const raw = str(req.body.statementText || '', 12000);
+  if (!raw) return res.status(400).json({ error: 'Paste bank statement rows (date, narration/UTR, credit amount) to match.' });
+  const open = col('payments').map(invoiceOut).filter((inv) => inv.payStatus !== 'cancelled' && inv.balance > 0);
+  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(0, 100);
+  const suggestions = lines.map((line, idx) => {
+    const nums = [...line.matchAll(/(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d{1,2})?)/gi)]
+      .map((m) => Number(String(m[1]).replace(/,/g, '')))
+      .filter((n) => Number.isFinite(n) && n >= 10);
+    const amount = nums.length ? nums[nums.length - 1] : 0;
+    const utrMatch = line.match(/\b([A-Z0-9]{10,22})\b/i);
+    const ref = utrMatch ? utrMatch[1] : '';
+    const lower = line.toLowerCase();
+    const candidates = open.filter((inv) => {
+      const exactBal = amount > 0 && Math.abs(inv.balance - amount) < 1;
+      const exactTotal = amount > 0 && Math.abs(inv.amount - amount) < 1;
+      const nameHit = inv.clientName && lower.includes(inv.clientName.toLowerCase().split(' ')[0]);
+      const invHit = inv.invoiceNumber && lower.includes(inv.invoiceNumber.toLowerCase());
+      return invHit || exactBal || exactTotal || (nameHit && amount > 0);
+    }).slice(0, 3);
+    return {
+      lineNumber: idx + 1,
+      raw: line,
+      detectedAmount: amount,
+      detectedRef: ref,
+      matches: candidates.map((c) => ({ id: c.id, invoiceNumber: c.invoiceNumber, clientName: c.clientName, orderNumber: c.orderNumber, balance: c.balance, total: c.amount })),
+    };
+  });
+  res.json({ rows: suggestions, openCount: open.length });
 });
 r.patch('/payments/:id', async (req, res, next) => {
   try {
@@ -1289,38 +1357,52 @@ r.get('/samples/by-code/:code', (req, res) => {
 });
 r.post('/samples', (req, res) => {
   const clientName = str(req.body.clientName, 120);
-  const productName = str(req.body.productName, 120);
-  if (!clientName || !productName) return res.status(400).json({ error: 'Client and product name are required' });
+  const rawItems = Array.isArray(req.body.items) && req.body.items.length
+    ? req.body.items
+    : [{ productId: req.body.productId, productName: req.body.productName, qty: req.body.qty, pieceCodes: req.body.pieceCodes }];
+  if (!clientName || !rawItems.some((it) => str(it.productName, 120))) {
+    return res.status(400).json({ error: 'Client and at least one product are required' });
+  }
   const days = num(req.body.days, num(getSettings().samplePickupDays, 15));
-  // Returnable comes back; Complimentary and Branded are theirs to keep (no pick-up reminder).
-  const kind = ['returnable', 'complimentary', 'branded'].includes(req.body.kind) ? req.body.kind : 'returnable';
-  const returnable = kind === 'returnable';
-  const typed = Array.isArray(req.body.pieceCodes) ? req.body.pieceCodes.map((x) => str(x, 40)).filter(Boolean).slice(0, 50) : [];
-  const codes = typed.length ? typed : req.body.autoCodes === false ? [] : nextSampleCodes(Math.floor(num(req.body.qty, 1)));
-  const row = insert('samples', {
-    clientName,
-    company: str(req.body.company, 120),
-    phone: str(req.body.phone, 30),
-    productId: str(req.body.productId, 60),
-    productName,
-    qty: Math.max(1, num(req.body.qty, codes.length || 1)),
-    pieceCodes: codes,
-    kind,
-    returnHow: returnable && ['we_collect', 'client_sends', 'courier'].includes(req.body.returnHow) ? req.body.returnHow : returnable ? 'we_collect' : '',
-    showcaseId: str(req.body.showcaseId, 60),
-    customerId: str(req.body.customerId, 60),
-    status: returnable ? 'out' : 'kept',
-    lentAt: new Date().toISOString(),
-    returnDue: returnable ? (isoOrEmpty(req.body.returnDue) || new Date(Date.now() + days * dayMs).toISOString()) : '',
-    givenBy: staffName(req),
-    givenById: staffId(req),
-    notes: str(req.body.notes, 300),
-    where: 'with_client',
-    whereNote: str(req.body.company, 120) || clientName,
-    moves: [{ at: new Date().toISOString(), where: 'with_client', note: `Given to ${clientName}`, by: staffName(req) }],
-  });
-  logActivity('Sample given', productName, codes.join(' ') || `${row.qty} pcs`, clientName, staffName(req));
-  res.json(sampleOut(row));
+  const SAMPLE_KINDS = ['returnable', 'deposit', 'paid', 'credit', 'complimentary', 'branded'];
+  const kind = SAMPLE_KINDS.includes(req.body.kind) ? req.body.kind : 'returnable';
+  const returnable = kind === 'returnable' || kind === 'deposit';
+  const givenBy = str(req.body.givenBy, 80) || staffName(req);
+  const returnHow = returnable && ['we_collect', 'client_sends', 'courier'].includes(req.body.returnHow) ? req.body.returnHow : returnable ? 'we_collect' : '';
+
+  const created = [];
+  for (const it of rawItems.slice(0, 30)) {
+    const productName = str(it.productName, 120);
+    if (!productName) continue;
+    const qty = Math.max(1, num(it.qty, 1));
+    const typed = Array.isArray(it.pieceCodes) ? it.pieceCodes.map((x) => str(x, 40)).filter(Boolean).slice(0, 50) : [];
+    const codes = typed.length ? typed : req.body.autoCodes === false ? [] : nextSampleCodes(qty);
+    const row = insert('samples', {
+      clientName,
+      company: str(req.body.company, 120),
+      phone: str(req.body.phone, 30),
+      productId: str(it.productId, 60),
+      productName,
+      qty: Math.max(1, num(it.qty, codes.length || 1)),
+      pieceCodes: codes,
+      kind,
+      returnHow,
+      showcaseId: str(req.body.showcaseId, 60),
+      customerId: str(req.body.customerId, 60),
+      status: returnable ? 'out' : (kind === 'paid' || kind === 'credit' ? 'kept' : 'kept'),
+      lentAt: new Date().toISOString(),
+      returnDue: returnable ? (isoOrEmpty(req.body.returnDue) || new Date(Date.now() + days * dayMs).toISOString()) : '',
+      givenBy,
+      givenById: staffId(req),
+      notes: str(req.body.notes, 300),
+      where: 'with_client',
+      whereNote: str(req.body.company, 120) || clientName,
+      moves: [{ at: new Date().toISOString(), where: 'with_client', note: `Given to ${clientName}`, by: givenBy }],
+    });
+    logActivity('Sample given', productName, codes.join(' ') || `${row.qty} pcs`, clientName, givenBy);
+    created.push(sampleOut(row));
+  }
+  res.json(created.length === 1 ? created[0] : { ...created[0], items: created, count: created.length });
 });
 r.patch('/samples/:id', (req, res) => {
   const cur = findById('samples', req.params.id);

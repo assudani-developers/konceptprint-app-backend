@@ -55,8 +55,11 @@ class WaWebManager {
   constructor() {
     this.client = null;
     this.state = {
-      status: 'disconnected', // disconnected | initializing | qr_ready | authenticated | connected | error
+      status: 'disconnected', // disconnected | initializing | qr_ready | code_ready | authenticated | connected | error
       qrDataUrl: null,
+      pairingCode: null,
+      pairingPhone: '',
+      linkMode: 'qr',
       phone: '',
       pushname: '',
       error: null,
@@ -67,6 +70,15 @@ class WaWebManager {
     this._onStatus = null;
     this._onInbound = null;
     this._onEvent = null;
+  }
+
+  hasSavedSession() {
+    try {
+      const defDir = path.join(AUTH_DIR, `session-${CLIENT_ID}`, 'Default');
+      return fs.existsSync(defDir);
+    } catch {
+      return false;
+    }
   }
 
   getStatus() {
@@ -97,12 +109,23 @@ class WaWebManager {
     this._onStatus?.(this.getStatus());
   }
 
-  async connect({ onStatus, onInbound, onEvent, _retriedFresh = false } = {}) {
+  async connect({ onStatus, onInbound, onEvent, phoneNumber = '', _retriedFresh = false } = {}) {
     if (onStatus) this._onStatus = onStatus;
     if (onInbound) this._onInbound = onInbound;
     if (onEvent) this._onEvent = onEvent;
 
-    if (this.client && ['initializing', 'qr_ready', 'authenticated', 'connected'].includes(this.state.status)) {
+    const pairPhone = phoneNumber ? cleanPhone(phoneNumber) : '';
+    const requestedMode = pairPhone ? 'phone' : 'qr';
+    const modeSwitch =
+      this.state.status !== 'connected' &&
+      this.state.status !== 'authenticated' &&
+      (requestedMode !== this.state.linkMode || (pairPhone && pairPhone !== this.state.pairingPhone));
+
+    if (
+      !modeSwitch &&
+      this.client &&
+      ['initializing', 'qr_ready', 'code_ready', 'authenticated', 'connected'].includes(this.state.status)
+    ) {
       const elapsed = Date.now() - new Date(this.state.updatedAt || 0).getTime();
       const staleInit = this.state.status === 'initializing' && elapsed > STALE_INIT_MS;
       if (!staleInit) return this.getStatus();
@@ -116,8 +139,22 @@ class WaWebManager {
     clearStaleProfileLocks();
 
     const executablePath = detectChromeExecutable();
-    this._setState({ status: 'initializing', qrDataUrl: null, error: null });
-    this._recordEvent('browser_starting', 'WhatsApp Web browser starting', executablePath ? 'Headless Chrome launching for QR link' : 'Starting bundled browser', { status: 'initializing' });
+    this._setState({
+      status: 'initializing',
+      qrDataUrl: null,
+      pairingCode: null,
+      pairingPhone: pairPhone,
+      linkMode: requestedMode,
+      error: null,
+    });
+    this._recordEvent(
+      'browser_starting',
+      pairPhone ? 'Generating WhatsApp pairing code' : 'WhatsApp Web browser starting',
+      pairPhone
+        ? `Requesting link code for +${pairPhone}`
+        : (executablePath ? 'Headless Chrome launching for QR link' : 'Starting bundled browser'),
+      { status: 'initializing' },
+    );
 
     const client = new Client({
       authStrategy: new LocalAuth({ clientId: CLIENT_ID, dataPath: AUTH_DIR }),
@@ -125,6 +162,9 @@ class WaWebManager {
       userAgent: CHROME_USER_AGENT,
       authTimeoutMs: 45000,
       qrMaxRetries: 4,
+      ...(pairPhone
+        ? { pairWithPhoneNumber: { phoneNumber: pairPhone, showNotification: true, intervalMs: 180000 } }
+        : {}),
       puppeteer: {
         headless: true,
         ...(executablePath ? { executablePath } : {}),
@@ -138,7 +178,7 @@ class WaWebManager {
       if (this.client !== client) return;
       try {
         const qrDataUrl = await QRCode.toDataURL(qr, { width: 320, margin: 2 });
-        this._setState({ status: 'qr_ready', qrDataUrl, error: null });
+        this._setState({ status: 'qr_ready', qrDataUrl, pairingCode: null, error: null });
         this._recordEvent('qr_generated', 'QR code ready to scan', 'Scan from WhatsApp -> Linked Devices on your phone', { status: 'qr_ready' });
       } catch (err) {
         this._setState({ status: 'error', error: err.message });
@@ -146,11 +186,32 @@ class WaWebManager {
       }
     });
 
+    client.on('code', (rawCode) => {
+      if (this.client !== client) return;
+      const clean = String(rawCode || '').trim();
+      const formatted = clean.length === 8 && !clean.includes('-')
+        ? `${clean.slice(0, 4)}-${clean.slice(4)}`
+        : clean;
+      this._setState({
+        status: 'code_ready',
+        pairingCode: formatted,
+        pairingPhone: pairPhone,
+        qrDataUrl: null,
+        error: null,
+      });
+      this._recordEvent(
+        'pairing_code',
+        'Phone pairing code ready',
+        `Enter ${formatted} in WhatsApp -> Linked Devices -> Link with phone number`,
+        { status: 'code_ready', phone: pairPhone },
+      );
+    });
+
     client.on('authenticated', () => {
       reachedAuth = true;
       if (this.client !== client) return;
-      this._setState({ status: 'authenticated', qrDataUrl: null, error: null });
-      this._recordEvent('authenticated', 'QR scanned, syncing WhatsApp chats', 'Phone linked with WhatsApp Web browser', { status: 'authenticated' });
+      this._setState({ status: 'authenticated', qrDataUrl: null, pairingCode: null, error: null });
+      this._recordEvent('authenticated', 'Device linked, syncing WhatsApp chats', 'Phone linked with WhatsApp Web browser', { status: 'authenticated' });
     });
 
     client.on('ready', () => {
@@ -160,6 +221,7 @@ class WaWebManager {
       this._setState({
         status: 'connected',
         qrDataUrl: null,
+        pairingCode: null,
         phone: info.wid?.user || '',
         pushname: info.pushname || 'WhatsApp Web',
         error: null,
@@ -171,7 +233,7 @@ class WaWebManager {
       if (this.client === client) this.client = null;
       client.destroy().catch(() => {});
       wipeSessionDir();
-      this._setState({ status: 'error', qrDataUrl: null, error: String(msg || 'Authentication failed') });
+      this._setState({ status: 'error', qrDataUrl: null, pairingCode: null, error: String(msg || 'Authentication failed') });
       this._recordEvent('session_error', 'WhatsApp Web auth failed', String(msg || 'Authentication failed'), { status: 'error' });
     });
 
@@ -179,7 +241,7 @@ class WaWebManager {
       if (this.client === client) this.client = null;
       client.destroy().catch(() => {});
       clearStaleProfileLocks();
-      this._setState({ status: 'disconnected', qrDataUrl: null, phone: '', pushname: '', error: String(reason || '') || null });
+      this._setState({ status: 'disconnected', qrDataUrl: null, pairingCode: null, phone: '', pushname: '', error: String(reason || '') || null });
       this._recordEvent('session_disconnected', 'WhatsApp Web disconnected', String(reason || 'Session closed'), { status: 'disconnected' });
     });
 
@@ -208,7 +270,7 @@ class WaWebManager {
       }
       clearStaleProfileLocks();
       if (wasActive) {
-        this._setState({ status: 'error', qrDataUrl: null, error: errMsg });
+        this._setState({ status: 'error', qrDataUrl: null, pairingCode: null, error: errMsg });
         this._recordEvent('session_error', 'WhatsApp Web browser failed', errMsg, { status: 'error' });
       }
     });
@@ -230,7 +292,7 @@ class WaWebManager {
     if (wipeAuth) {
       try { fs.rmSync(AUTH_DIR, { recursive: true, force: true }); } catch {}
     }
-    this._setState({ status: 'disconnected', qrDataUrl: null, phone: '', pushname: '', error: null });
+    this._setState({ status: 'disconnected', qrDataUrl: null, pairingCode: null, pairingPhone: '', phone: '', pushname: '', error: null });
     this._recordEvent('session_disconnected', 'Device unlinked manually', wipeAuth ? 'Cleared saved browser session' : 'Paused session', { status: 'disconnected' });
     return this.getStatus();
   }

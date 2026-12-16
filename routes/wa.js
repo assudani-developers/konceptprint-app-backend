@@ -238,22 +238,47 @@ export function createWaRouter() {
     res.json({ webSession: waWeb.getStatus(), activity: recentWaActivity(80) });
   });
 
+  const waCallbacks = {
+    onStatus: (s) => {
+      broadcast('web_status', s);
+      emitRealtime('workspace', 'wa:status', s);
+    },
+    onInbound: (m) => handleInboundMessage(m),
+    onEvent: (ev) => recordWaEvent({ ...ev, initiatedBy: 'WhatsApp Web' }),
+  };
+
+  if (
+    process.env.NODE_ENV !== 'test' &&
+    !process.env.DISABLE_WA_AUTOCONNECT &&
+    waWeb.hasSavedSession() &&
+    waWeb.getStatus().status === 'disconnected'
+  ) {
+    setTimeout(() => {
+      if (waWeb.getStatus().status === 'disconnected') {
+        waWeb.connect(waCallbacks).catch(() => {});
+      }
+    }, 2500);
+  }
+
   r.post('/web/connect', async (req, res) => {
+    const rawPhone = str(req.body?.phoneNumber || req.body?.phone || '', 30);
+    const cleanedPhone = rawPhone ? cleanPhone(rawPhone) : '';
+    if (rawPhone && (cleanedPhone.length < 10 || cleanedPhone.length > 15)) {
+      return res.status(400).json({ error: 'Enter a valid 10-digit WhatsApp phone number (e.g. 9928100644 or 919928100644).' });
+    }
     const actor = req.staff?.name || 'Team';
     recordWaEvent({
       kind: 'session_requested',
-      title: 'QR link session initiated',
-      detail: `${actor} started WhatsApp Web QR connection`,
+      title: cleanedPhone ? 'Phone pairing code requested' : 'QR link session initiated',
+      detail: cleanedPhone
+        ? `${actor} requested a pairing code for +${cleanedPhone}`
+        : `${actor} started WhatsApp Web QR connection`,
       status: 'initializing',
       initiatedBy: actor,
     });
     const status = await waWeb.connect({
-      onStatus: (s) => {
-        broadcast('web_status', s);
-        emitRealtime('workspace', 'wa:status', s);
-      },
-      onInbound: (m) => handleInboundMessage(m),
-      onEvent: (ev) => recordWaEvent({ ...ev, initiatedBy: 'WhatsApp Web' }),
+      ...waCallbacks,
+      phoneNumber: cleanedPhone,
     });
     res.json({ ...status, activity: recentWaActivity(40) });
   });
