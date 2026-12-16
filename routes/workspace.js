@@ -86,24 +86,140 @@ function confirmedOrdersList(user) {
   return combined.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
 }
 
-function buildReports() {
-  const orders = col('orders');
-  const showcases = col('showcases').filter((s) => !s.cancelled);
+function fyBounds(fy = '') {
+  if (!fy || fy === 'all') return null;
+  const now = new Date();
+  const yr = now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1;
+  const startYr = /^\d{4}/.test(fy) ? Number(fy.slice(0, 4)) : (fy === 'last_fy' ? yr - 1 : yr);
+  return { from: new Date(Date.UTC(startYr, 3, 1)), to: new Date(Date.UTC(startYr + 1, 2, 31, 23, 59, 59, 999)) };
+}
+
+function inFyRange(dt, b) {
+  if (!b) return true;
+  if (!dt) return false;
+  const d = new Date(dt);
+  return Number.isFinite(d.getTime()) && d >= b.from && d <= b.to;
+}
+
+function buildReports(fy = '') {
+  const bounds = fyBounds(fy);
+  const orders = col('orders').filter((o) => inFyRange(o.createdAt, bounds));
+  const showcases = col('showcases').filter((s) => !s.cancelled && inFyRange(s.createdAt, bounds));
   const approvedShowcases = showcases.filter((s) => s.quoteStatus === 'approved');
-  // Totals live on the hydrated showcase (quote maths), not on the stored row.
   const quoteTotal = (s) => { try { return num(hydrateShowcase(s).quoteSummary?.total, 0); } catch { return 0; } };
   const leads = col('leads');
   const quotes = col('quotes');
-  const pos = col('purchaseOrders');
-  const payments = col('payments');
+  const pos = col('purchaseOrders').filter((p) => inFyRange(p.poDate || p.createdAt, bounds));
+  const payments = col('payments').filter((p) => inFyRange(p.invoiceDate || p.createdAt, bounds));
+  const products = col('products').filter((p) => p.active !== false);
+  const categories = Object.fromEntries(col('categories').map((c) => [c.id, c.name]));
 
   const orderRev = orders.reduce((s, o) => s + num(o.total, 0), 0);
   const showcaseRev = approvedShowcases.reduce((s, x) => s + quoteTotal(x), 0);
   const pipelineVal = showcases.filter((s) => s.quoteStatus !== 'approved').reduce((s, x) => s + quoteTotal(x), 0)
     + leads.filter((l) => l.stage !== 'lost').reduce((s, l) => s + num(l.value, 0), 0);
   const poSpend = pos.reduce((s, p) => s + num(p.amount, 0), 0);
-  const collected = payments.filter((p) => p.status === 'paid').reduce((s, p) => s + num(p.amount, 0), 0)
+  const collected = payments.filter((p) => p.status === 'paid' || p.payStatus === 'paid').reduce((s, p) => s + num(p.amount, 0), 0)
     + orders.filter((o) => o.paymentStatus === 'paid').reduce((s, o) => s + num(o.total, 0), 0);
+
+  // Aggregation by Client, Product, Brand for Reports tabs (Sales, Brands, Products & stock, Clients, Samples lost)
+  const clientAgg = {};
+  const prodAgg = {};
+  const brandAgg = {};
+  const addSaleLine = ({ client, company, prodId, name, qty, amount }) => {
+    const cKey = (company || client || 'Walk-in Client').trim();
+    if (!clientAgg[cKey]) clientAgg[cKey] = { client: cKey, company: company || '', orders: 0, qty: 0, sales: 0, paid: 0, pending: 0 };
+    clientAgg[cKey].sales += amount;
+    clientAgg[cKey].qty += qty;
+    const prod = prodId ? products.find((p) => p.id === prodId) : null;
+    const pName = name || prod?.name || 'Custom Item';
+    if (!prodAgg[pName]) prodAgg[pName] = { product: pName, sku: prod?.sku || '', category: categories[prod?.categoryId] || '', qty: 0, clientsSet: new Set(), sales: 0 };
+    prodAgg[pName].qty += qty;
+    prodAgg[pName].clientsSet.add(cKey);
+    prodAgg[pName].sales += amount;
+    const brandName = (prod?.brand || prod?.category || categories[prod?.categoryId] || 'Koncept Studio').trim();
+    if (!brandAgg[brandName]) brandAgg[brandName] = { brand: brandName, qty: 0, orders: 0, sales: 0 };
+    brandAgg[brandName].qty += qty;
+    brandAgg[brandName].orders += 1;
+    brandAgg[brandName].sales += amount;
+  };
+
+  for (const s of approvedShowcases) {
+    const h = hydrateShowcase(s);
+    const cKey = (s.company || s.clientName || 'Client').trim();
+    if (!clientAgg[cKey]) clientAgg[cKey] = { client: cKey, company: s.company || '', orders: 0, qty: 0, sales: 0, paid: 0, pending: 0 };
+    clientAgg[cKey].orders += 1;
+    for (const l of h.shortlist || []) {
+      addSaleLine({ client: s.clientName, company: s.company, prodId: l.productId, name: l.productName, qty: num(l.qty, 0), amount: num(l.total, 0) });
+    }
+  }
+  for (const o of orders) {
+    const cKey = (o.company || o.clientName || o.customerName || 'Order Client').trim();
+    if (!clientAgg[cKey]) clientAgg[cKey] = { client: cKey, company: o.company || '', orders: 0, qty: 0, sales: 0, paid: 0, pending: 0 };
+    clientAgg[cKey].orders += 1;
+    for (const it of o.items || []) {
+      addSaleLine({ client: cKey, company: o.company, prodId: it.productId, name: it.name || it.productName, qty: num(it.qty, 0), amount: num(it.total, num(it.price, 0) * num(it.qty, 0)) });
+    }
+  }
+  for (const p of payments) {
+    if (p.payStatus === 'cancelled') continue;
+    const inv = invoiceOut(p);
+    const cKey = (inv.clientName || 'Client').trim();
+    if (clientAgg[cKey]) {
+      clientAgg[cKey].paid += num(inv.paid, 0);
+      clientAgg[cKey].pending += num(inv.balance, 0);
+    }
+  }
+
+  const byClient = Object.values(clientAgg).sort((a, b) => b.sales - a.sales).map((c) => ({ ...c, sales: Math.round(c.sales), paid: Math.round(c.paid), pending: Math.round(c.pending) }));
+  const byProduct = Object.values(prodAgg).sort((a, b) => b.sales - a.sales).map(({ clientsSet, ...rest }) => ({ ...rest, clients: clientsSet.size, sales: Math.round(rest.sales) }));
+  const byBrand = Object.values(brandAgg).sort((a, b) => b.sales - a.sales).map((b) => ({ ...b, sales: Math.round(b.sales) }));
+
+  // Products & Stock (with GST vs Without GST split)
+  let totalStockValue = 0;
+  let gstStockUnits = 0;
+  let nonGstStockUnits = 0;
+  let lowStockCount = 0;
+  let outOfStockCount = 0;
+  const stockRows = products.map((p) => {
+    const g = p.gstStock != null ? Math.max(0, Math.floor(num(p.gstStock, 0))) : Math.max(0, Math.floor(num(p.stock, 0)));
+    const ng = Math.max(0, Math.floor(num(p.nonGstStock, 0)));
+    const total = g + ng;
+    const price = num(p.tiers?.[0]?.price, 0);
+    const val = Math.round(total * price);
+    gstStockUnits += g;
+    nonGstStockUnits += ng;
+    totalStockValue += val;
+    if (total <= 0) outOfStockCount += 1;
+    else if (total <= Math.max(0, num(p.lowStock, 0))) lowStockCount += 1;
+    return {
+      id: p.id, name: p.name, sku: p.sku || '', brand: p.brand || '', category: categories[p.categoryId] || '',
+      gstStock: g, nonGstStock: ng, stock: total, lowStock: num(p.lowStock, 0), unitPrice: price, stockValue: val, trackStock: !!p.trackStock,
+    };
+  });
+
+  // Samples overdue / lost
+  const samples = col('samples').map(sampleOut);
+  const samplesLostRows = samples.filter((s) => s.status === 'lost' || s.overdue || s.status === 'out').map((s) => ({
+    id: s.id, code: s.sampleCode || s.number || s.id, productName: s.productName, clientName: s.clientName,
+    status: s.status, overdue: !!s.overdue, daysOut: s.daysOut || 0, givenAt: s.givenAt, dueAt: s.dueAt, givenBy: s.by || '',
+  }));
+
+  // Purchase GST vs Non-GST totals
+  let gstPurchasedQty = 0;
+  let nonGstPurchasedQty = 0;
+  let gstSpend = 0;
+  let nonGstSpend = 0;
+  for (const po of pos) {
+    for (const it of po.items || []) {
+      const gq = it.gstQty != null ? num(it.gstQty, 0) : (po.taxType === 'non_gst' ? 0 : num(it.qty, 0));
+      const ngq = it.nonGstQty != null ? num(it.nonGstQty, 0) : (po.taxType === 'non_gst' ? num(it.qty, 0) : 0);
+      gstPurchasedQty += gq;
+      nonGstPurchasedQty += ngq;
+      gstSpend += gq * num(it.rate, 0);
+      nonGstSpend += ngq * num(it.rate, 0);
+    }
+  }
 
   return {
     confirmedRevenue: Math.round(orderRev + showcaseRev),
@@ -113,11 +229,18 @@ function buildReports() {
     estimatedMarginPct: (orderRev + showcaseRev) > 0 ? Math.max(12, Math.round(((orderRev + showcaseRev - poSpend) / (orderRev + showcaseRev)) * 100)) : 26,
     showcasesCount: showcases.length,
     approvedShowcasesCount: approvedShowcases.length,
+    confirmedOrdersCount: orders.length + approvedShowcases.length,
     leadsCount: leads.length,
     quotesCount: quotes.length,
-    confirmedOrdersCount: orders.length + approvedShowcases.length,
-    samplesOutCount: col('samples').filter((s) => s.status === 'out').length,
+    samplesOutCount: samples.filter((s) => s.status === 'out').length,
     openPoCount: pos.filter((p) => p.status !== 'received').length,
+    avgOrderValue: (orders.length + approvedShowcases.length) > 0 ? Math.round((orderRev + showcaseRev) / (orders.length + approvedShowcases.length)) : 0,
+    byClient,
+    byProduct,
+    byBrand,
+    productsStock: { totalStockValue, gstStockUnits, nonGstStockUnits, lowStockCount, outOfStockCount, rows: stockRows },
+    samplesLost: { overdueCount: samples.filter((s) => s.overdue).length, lostCount: samples.filter((s) => s.status === 'lost').length, rows: samplesLostRows },
+    purchaseTaxSummary: { gstPurchasedQty, nonGstPurchasedQty, gstSpend: Math.round(gstSpend), nonGstSpend: Math.round(nonGstSpend) },
   };
 }
 
@@ -206,12 +329,13 @@ export function productExtras(b = {}, { canSeeCosts: managers = true } = {}) {
   if (b.tags != null) out.tags = list(b.tags, 40, 20);
   if (b.replyCodes != null) out.replyCodes = list(b.replyCodes, 20, 10).map((x) => x.toUpperCase().replace(/\s+/g, ''));
   if (b.brandingMethods != null) out.brandingMethods = list(b.brandingMethods, 60, 20);
-  for (const [k, n] of [['model', 60], ['hsn', 12], ['rackShelf', 60], ['size', 80], ['weight', 40], ['material', 80], ['cartonWeight', 40], ['packaging', 120], ['sampleLocation', 120], ['internalNotes', 1500], ['driveFolder', 500], ['videoUrl', 500]]) {
+  for (const [k, n] of [['brand', 80], ['model', 60], ['hsn', 12], ['rackShelf', 60], ['size', 80], ['weight', 40], ['material', 80], ['cartonWeight', 40], ['packaging', 120], ['sampleLocation', 120], ['internalNotes', 1500], ['driveFolder', 500], ['videoUrl', 500], ['mockupImage', 500]]) {
     if (b[k] != null) out[k] = str(b[k], n);
   }
+  if (b.mrp != null) out.mrp = b.mrp === '' ? null : Math.max(0, num(b.mrp, 0));
   if (b.gstRate != null) out.gstRate = b.gstRate === '' ? null : Math.max(0, Math.min(40, num(b.gstRate, 0)));
   for (const k of ['piecesPerCarton', 'samplePieces', 'openingStock']) if (b[k] != null) out[k] = Math.max(0, Math.floor(num(b[k], 0)));
-  for (const k of ['publicCatalogue', 'packagingDone']) if (b[k] != null) out[k] = !!b[k];
+  for (const k of ['publicCatalogue', 'packagingDone', 'clientMockups']) if (b[k] != null) out[k] = !!b[k];
   // Showkase "When out of stock": keep showing, hide from clients, or show "Ready in N days".
   if (b.whenOut != null) out.whenOut = ['show', 'hide', 'ready'].includes(b.whenOut) ? b.whenOut : 'show';
   if (b.readyInDays != null) out.readyInDays = Math.max(0, Math.min(365, Math.floor(num(b.readyInDays, 0))));
@@ -355,6 +479,11 @@ r.get('/', optionalUser, (req, res) => {
 });
 
 r.get('/reports/ledger', (_req, res) => res.json(ledgerPayload()));
+r.get('/reports', (req, res) => {
+  const managers = canSeeCosts(req.staff);
+  const rep = buildReports(str(req.query.fy || '', 20));
+  res.json(managers ? rep : { ...rep, poSpend: null, estimatedMarginPct: null, purchaseTaxSummary: null });
+});
 
 // ---- Confirmed Orders ----
 r.get('/orders', optionalUser, (req, res) => res.json(confirmedOrdersList(req.user)));
@@ -907,6 +1036,13 @@ r.post('/payments', async (req, res, next) => {
     await upsertRowDirect('payments', row).catch(() => {});
     logActivity('Invoice created', `${row.invoiceNumber} (${billType})`, row.orderNumber, clientName, staffName(req));
     emitRealtime('workspace', 'payment:created', { id: row.id, invoiceNumber: row.invoiceNumber });
+    if (row.showcaseSlug || row.showcaseId) {
+      const scMatch = col('showcases').find((s) => s.id === row.showcaseId || s.slug === row.showcaseSlug);
+      if (scMatch) {
+        emitRealtime(`showcase:${scMatch.slug}`, 'showcase:updated', { showcase: hydrateShowcase(scMatch, null) });
+        emitRealtime('workspace', 'showcase:updated', { id: scMatch.id, slug: scMatch.slug });
+      }
+    }
     res.json(invoiceOut(row));
   } catch (err) {
     next(err);
@@ -1659,12 +1795,17 @@ r.post('/purchase-orders', requireManager, async (req, res, next) => {
   const items = Array.isArray(req.body.items) ? req.body.items : [];
   let subtotal = 0;
   let gstAmount = 0;
+  const fallbackTaxType = normTaxType(req.body.taxType || 'gst');
   const cleanItems = items.map((it) => {
-    const qty = num(it.qty, 0);
+    const rawQty = Math.max(0, Math.floor(num(it.qty, 0)));
+    const hasSplit = it.gstQty != null || it.nonGstQty != null;
+    const gstQty = hasSplit ? Math.max(0, Math.floor(num(it.gstQty, 0))) : (fallbackTaxType === 'gst' ? rawQty : 0);
+    const nonGstQty = hasSplit ? Math.max(0, Math.floor(num(it.nonGstQty, 0))) : (fallbackTaxType === 'non_gst' ? rawQty : 0);
+    const qty = hasSplit ? (gstQty + nonGstQty || rawQty) : rawQty;
     const rate = num(it.rate, 0);
-    const gstPct = num(it.gstPct, 18);
+    const gstPct = gstQty > 0 ? num(it.gstPct, 18) : 0;
     const lineSub = qty * rate;
-    const lineGst = lineSub * (gstPct / 100);
+    const lineGst = (gstQty * rate) * (gstPct / 100);
     subtotal += lineSub;
     gstAmount += lineGst;
     return {
@@ -1672,6 +1813,8 @@ r.post('/purchase-orders', requireManager, async (req, res, next) => {
       itemName: str(it.itemName, 160),
       spec: str(it.spec, 160),
       qty,
+      gstQty,
+      nonGstQty,
       unit: str(it.unit || 'pcs', 20),
       rate,
       gstPct,
@@ -1680,12 +1823,12 @@ r.post('/purchase-orders', requireManager, async (req, res, next) => {
   });
   const total = cleanItems.length ? Math.round(subtotal + gstAmount) : num(req.body.amount, 0);
   const summary = cleanItems.length
-    ? cleanItems.map((x) => `${x.itemName || 'Item'} · ${x.qty} ${x.unit}`).join(', ')
+    ? cleanItems.map((x) => `${x.itemName || 'Item'} · ${x.qty} ${x.unit}${x.gstQty && x.nonGstQty ? ` (${x.gstQty} GST + ${x.nonGstQty} Non-GST)` : ''}`).join(', ')
     : str(req.body.itemsSummary, 240);
 
   const row = insert('purchaseOrders', {
     number: str(req.body.number || code('PO'), 40),
-    taxType: normTaxType(req.body.taxType || (gstAmount > 0 ? 'gst' : 'non_gst')),
+    taxType: cleanItems.some((x) => x.gstQty > 0) && cleanItems.some((x) => x.nonGstQty > 0) ? 'mixed' : normTaxType(req.body.taxType || (gstAmount > 0 ? 'gst' : 'non_gst')),
     supplierId: str(req.body.supplierId, 60),
     supplierName,
     clientOrderNumber: str(req.body.clientOrderNumber, 40),
@@ -1761,23 +1904,35 @@ r.post('/purchase-orders/:id/receive', requireManager, (req, res) => {
   const cur = poOut(po);
   if (['closed', 'cancelled'].includes(cur.status)) return res.status(400).json({ error: 'This purchase order is closed.' });
   const lines = Array.isArray(req.body.lines) ? req.body.lines : [];
+  const defaultMode = normTaxType(req.body.taxType || (po.taxType === 'non_gst' ? 'non_gst' : 'gst'));
   const items = cur.items.map((it) => ({ ...it }));
   const got = [];
   for (const l of lines) {
     const i = Math.floor(num(l.index, -1));
-    const q = Math.floor(num(l.qty, 0));
+    const hasSplit = l.gstQty != null || l.nonGstQty != null;
+    const gstQty = hasSplit ? Math.max(0, Math.floor(num(l.gstQty, 0))) : 0;
+    const nonGstQty = hasSplit ? Math.max(0, Math.floor(num(l.nonGstQty, 0))) : 0;
+    const q = hasSplit ? (gstQty + nonGstQty) : Math.floor(num(l.qty, 0));
     const rej = Math.max(0, Math.floor(num(l.rejected, 0)));
     if (!items[i] || q + rej <= 0 || q < 0) continue;
     const left = num(items[i].qty, 0) - num(items[i].receivedQty, 0) - num(items[i].rejectedQty, 0);
     if (q + rej > left) return res.status(400).json({ error: `${items[i].itemName || 'Line ' + (i + 1)}: only ${left} left to receive.` });
     items[i].receivedQty = num(items[i].receivedQty, 0) + q;
+    const lineGst = hasSplit ? gstQty : ((items[i].gstQty && !items[i].nonGstQty) ? q : (items[i].nonGstQty && !items[i].gstQty) ? 0 : (defaultMode === 'gst' ? q : 0));
+    const lineNonGst = hasSplit ? nonGstQty : Math.max(0, q - lineGst);
+    items[i].receivedGstQty = num(items[i].receivedGstQty, 0) + lineGst;
+    items[i].receivedNonGstQty = num(items[i].receivedNonGstQty, 0) + lineNonGst;
     if (rej) items[i].rejectedQty = num(items[i].rejectedQty, 0) + rej;
-    got.push({ index: i, qty: q, rejected: rej, itemName: items[i].itemName, productId: items[i].productId });
+    got.push({ index: i, qty: q, gstQty: lineGst, nonGstQty: lineNonGst, rejected: rej, itemName: items[i].itemName, productId: items[i].productId });
   }
   if (!got.length) return res.status(400).json({ error: 'Enter how many pieces came in.' });
   const at = isoOrEmpty(req.body.date) || new Date().toISOString();
-  const mode = normTaxType(req.body.taxType || po.taxType || 'gst');
-  for (const g of got.filter((x) => x.qty > 0)) creditStock({ productId: g.productId, itemName: g.itemName, qty: g.qty, taxType: mode, ref: po.number, customer: po.supplierName, by: staffName(req) });
+  for (const g of got.filter((x) => x.qty > 0)) {
+    if (g.gstQty > 0) creditStock({ productId: g.productId, itemName: g.itemName, qty: g.gstQty, taxType: 'gst', ref: po.number, customer: po.supplierName, by: staffName(req), reason: 'Purchase received (With GST)' });
+    if (g.nonGstQty > 0) creditStock({ productId: g.productId, itemName: g.itemName, qty: g.nonGstQty, taxType: 'non_gst', ref: po.number, customer: po.supplierName, by: staffName(req), reason: 'Purchase received (Without GST)' });
+  }
+  const hasBoth = got.some((x) => x.gstQty > 0) && got.some((x) => x.nonGstQty > 0);
+  const mode = hasBoth ? 'mixed' : (got.every((x) => x.nonGstQty > 0 && x.gstQty === 0) ? 'non_gst' : defaultMode);
   const updated = update('purchaseOrders', po.id, { taxType: mode, items, deliveries: [{ id: code('GRN'), at, taxType: mode, lines: got, billNumber: str(req.body.billNumber, 60), note: str(req.body.note, 300), by: staffName(req) }, ...(po.deliveries || [])].slice(0, 100) });
   const out = poOut(updated);
   update('purchaseOrders', po.id, { status: out.status });

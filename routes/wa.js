@@ -264,8 +264,7 @@ export function createWaRouter() {
     res.json({ ...status, activity: recentWaActivity(40) });
   });
 
-  // Dashboard & Live Initiated Monitor (1-to-1 + Assistant + Auto-Replies)
-  r.get('/dashboard', (_req, res) => {
+  function buildDashboardPayload() {
     const contacts = col('waContacts');
     const messages = col('waMessages');
     const activity = recentWaActivity(40);
@@ -280,7 +279,7 @@ export function createWaRouter() {
       else deliveryBreakdown.sent += 1;
     }
 
-    res.json({
+    return {
       mode: 'whatsapp-web-only',
       totalContacts: contacts.length,
       totalTemplates: col('waTemplates').length,
@@ -294,7 +293,109 @@ export function createWaRouter() {
         const c = findById('waContacts', m.contactId) || {};
         return { ...m, contactName: c.name || 'Unknown', phone: c.phone || '' };
       }),
+    };
+  }
+
+  // Fast single-call bootstrap for instant tab switching in FlowKase app
+  r.get('/bootstrap', (req, res) => {
+    const webSession = waWeb.getStatus();
+    const contacts = [...col('waContacts')].sort((a, b) => new Date(b.lastMessageAt || 0) - new Date(a.lastMessageAt || 0));
+    const requestedId = str(req.query.contactId, 60);
+    const activeContact = (requestedId && findById('waContacts', requestedId)) || contacts[0] || null;
+    const threadMessages = activeContact
+      ? col('waMessages')
+          .filter((m) => m.contactId === activeContact.id)
+          .sort((a, b) => new Date(a.timestamp || 0) - new Date(b.timestamp || 0))
+      : [];
+    const wa = waConfig();
+    const store = getSettings();
+    const assistantMessages = [...col('waAssistantMessages')].sort((a, b) => new Date(a.at || 0) - new Date(b.at || 0));
+    res.json({
+      dashboard: buildDashboardPayload(),
+      conversations: contacts,
+      selectedId: activeContact?.id || null,
+      thread: activeContact ? { contact: activeContact, messages: threadMessages } : {},
+      templates: col('waTemplates'),
+      media: col('waMedia'),
+      settings: {
+        enabled: wa.enabled,
+        businessNumber: wa.businessNumber,
+        welcomeReply: wa.welcomeReply,
+        triggers: wa.triggers,
+        webSession,
+        storeName: store.storeName,
+      },
+      assistantMessages,
+      activity: recentWaActivity(60),
+      webSession,
     });
+  });
+
+  // Direct WhatsApp Web send (used by Showcase/Order/Customer WhatsApp buttons when Web QR is linked)
+  r.post('/web/send', async (req, res) => {
+    const phone = cleanPhone(req.body.phone || '');
+    const text = str(req.body.text, 4096);
+    const mediaUrl = str(req.body.mediaUrl, 500);
+    const name = str(req.body.name || req.body.clientName || '', 100);
+    if (!phone || phone.length < 10) return res.status(400).json({ error: 'Valid client phone / WhatsApp number is required.' });
+    if (!text && !mediaUrl) return res.status(400).json({ error: 'Message text is required.' });
+
+    const st = waWeb.getStatus();
+    if (st.status !== 'connected') {
+      const waMe = `https://wa.me/${phone}${text ? `?text=${encodeURIComponent(text)}` : ''}`;
+      return res.json({ ok: false, connected: false, fallbackUrl: waMe, status: st.status });
+    }
+
+    const contact = findOrCreateContact(phone, name);
+    const localPath = mediaUrl.startsWith('/uploads/') ? path.join(UPLOADS_ROOT, path.basename(mediaUrl)) : '';
+    const sent = mediaUrl
+      ? await waWeb.sendMedia(contact.phone, { link: mediaUrl, localPath, caption: text })
+      : await waWeb.sendText(contact.phone, text);
+
+    if (!sent.success) {
+      recordWaEvent({
+        kind: 'send_failed',
+        title: `Failed WhatsApp Web send to ${contact.name}`,
+        detail: sent.error,
+        phone: contact.phone,
+        status: 'failed',
+        initiatedBy: req.staff?.name || 'Team',
+        contactId: contact.id,
+      });
+      return res.status(400).json({ error: sent.error || 'Could not send message via WhatsApp Web.' });
+    }
+
+    const msg = insert('waMessages', {
+      contactId: contact.id,
+      direction: 'outbound',
+      type: mediaUrl ? 'image' : 'text',
+      body: text || '[media]',
+      mediaUrl: mediaUrl || null,
+      wamid: sent.messageId,
+      simulated: false,
+      status: 'sent',
+      timestamp: new Date().toISOString(),
+    });
+    update('waContacts', contact.id, { lastMessageText: msg.body, lastMessageAt: msg.timestamp });
+    broadcast('message', { contactId: contact.id, message: msg });
+    emitRealtime('workspace', 'wa:message', { contactId: contact.id, message: msg });
+    recordWaEvent({
+      kind: 'outbound',
+      title: `Sent direct WhatsApp to ${contact.name}`,
+      detail: msg.body.slice(0, 140),
+      phone: contact.phone,
+      status: 'sent',
+      simulated: false,
+      initiatedBy: req.staff?.name || 'Team',
+      linkUrl: str(req.body.linkUrl || '', 300),
+      contactId: contact.id,
+    });
+    res.json({ ok: true, connected: true, message: msg, contact });
+  });
+
+  // Dashboard & Live Initiated Monitor (1-to-1 + Assistant + Auto-Replies)
+  r.get('/dashboard', (_req, res) => {
+    res.json(buildDashboardPayload());
   });
 
   // Natural Language Assistant Chat (Category link + Client lead + Auto WhatsApp Send)

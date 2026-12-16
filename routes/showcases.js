@@ -10,6 +10,8 @@ import { UPLOAD_DIR } from './uploads.js';
 import { unitPrice, round2 } from '../lib/pricing.js';
 import { quoteTotals, gstMode, quoteExpired, amountInWords, DEFAULT_QUOTE_TERMS, last10, giftBuild } from '../lib/showkaseLogic.js';
 import { rateLimit } from '../lib/rateLimit.js';
+import { emitRealtime } from '../lib/infra/realtime.js';
+import { invoiceHtml } from '../lib/invoicePage.js';
 
 const mockupMemUpload = multer({
   storage: multer.memoryStorage(),
@@ -166,13 +168,82 @@ r.get('/', requireStaff, (req, res) => {
   res.json(col('showcases').map((sc) => hydrateShowcase(sc, req.user)));
 });
 
+function showcaseInvoices(sc) {
+  return col('payments')
+    .filter((p) => p.payStatus !== 'cancelled' && (p.showcaseId === sc.id || p.showcaseSlug === sc.slug || (sc.number && p.orderNumber === sc.number)))
+    .sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+}
+
+function broadcastShowcaseUpdate(sc, hydrated) {
+  if (!sc) return;
+  const payload = hydrated || hydrateShowcase(sc, null);
+  emitRealtime(`showcase:${sc.slug}`, 'showcase:updated', { showcase: payload, invoices: showcaseInvoices(sc).map((i) => ({ id: i.id, invoiceNumber: i.invoiceNumber, kind: i.kind, billingMode: i.billingMode, amount: i.amount, payStatus: i.payStatus })) });
+  emitRealtime('workspace', 'showcase:updated', { id: sc.id, slug: sc.slug, number: sc.number, quoteStatus: sc.quoteStatus, updatedAt: sc.updatedAt });
+}
+
+r.get('/:slug/live', (req, res) => {
+  const sc = col('showcases').find((x) => x.slug === req.params.slug || x.id === req.params.slug);
+  if (!sc) return res.status(404).json({ error: 'Showcase not found' });
+  const hydrated = hydrateShowcase(sc, req.user);
+  const invoices = showcaseInvoices(sc).map((i) => ({
+    id: i.id,
+    invoiceNumber: i.invoiceNumber,
+    kind: i.kind,
+    billingMode: i.billingMode,
+    amount: i.amount,
+    payStatus: i.payStatus,
+    invoiceDate: i.invoiceDate,
+    url: `/api/showcases/${encodeURIComponent(sc.slug)}/invoice?id=${encodeURIComponent(i.id)}`,
+  }));
+  res.json({ showcase: hydrated, invoices });
+});
+
+r.get('/:slug/invoice', (req, res) => {
+  const sc = col('showcases').find((x) => x.slug === req.params.slug || x.id === req.params.slug);
+  if (!sc) return res.status(404).send('Showcase not found');
+  const invoices = showcaseInvoices(sc);
+  const picked = req.query.id ? invoices.find((i) => i.id === req.query.id) : invoices[0];
+  if (picked) {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.send(invoiceHtml(picked, getSettings()));
+  }
+  const hydrated = hydrateShowcase(sc, req.user);
+  const s = hydrated.quoteSummary || {};
+  const fallbackInv = {
+    id: sc.id,
+    invoiceNumber: sc.number || 'QUOTE',
+    kind: 'proforma',
+    billingMode: sc.taxMode === 'non_gst' ? 'non_gst' : 'gst',
+    clientName: sc.company || sc.clientName,
+    clientGstin: sc.clientGstin || '',
+    orderNumber: sc.number || '',
+    invoiceDate: sc.quoteSentAt || sc.createdAt || new Date().toISOString(),
+    items: (hydrated.shortlist || []).map((l) => ({ name: l.productName, qty: l.qty, unitPrice: l.unit, total: l.total })),
+    subtotal: s.subtotal || 0,
+    discount: s.discount || 0,
+    charges: s.charges || 0,
+    chargesLabel: s.chargesLabel || 'Delivery',
+    taxes: s.taxes || [],
+    taxAmount: s.gst || 0,
+    gstPct: s.gstRate ?? 18,
+    amount: s.total || 0,
+    inWords: s.inWords || '',
+    receipts: [],
+    balance: s.total || 0,
+    payStatus: 'unpaid',
+  };
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  return res.send(invoiceHtml(fallbackInv, getSettings()));
+});
+
 r.get('/:slug', (req, res) => {
   const sc = col('showcases').find((x) => x.slug === req.params.slug || x.id === req.params.slug);
   if (!sc) return res.status(404).json({ error: 'Showcase not found' });
   // The team opening the link isn't counted as the client opening it.
   if (req.query.track === '1' && !staffForToken(readTokenFromReq(req))) {
     const now = new Date().toISOString();
-    update('showcases', sc.id, { views: (sc.views || 0) + 1, lastViewedAt: now, ...(sc.firstViewedAt ? {} : { firstViewedAt: now }) });
+    const upd = update('showcases', sc.id, { views: (sc.views || 0) + 1, lastViewedAt: now, ...(sc.firstViewedAt ? {} : { firstViewedAt: now }) });
+    broadcastShowcaseUpdate(upd);
   }
   res.json(hydrateShowcase(sc, req.user));
 });
@@ -272,7 +343,7 @@ r.patch('/:slug', async (req, res) => {
   const t = readTokenFromReq(req);
   const staff = t && !(await isTokenRevoked(t.jti)) ? staffForToken(t) : null;
   const raw = req.body || {};
-  const b = staff ? raw : Object.fromEntries(Object.entries(raw).filter(([k]) => ['shortlist', 'quoteStatus', 'approvedBy', 'poNumber', 'submitShortlist', 'clientMessage', 'approvalNote', 'approvalFiles', 'notForUs', 'seenIds', 'mockupDecision', 'clientRequest', 'addSeconds'].includes(k)));
+  const b = staff ? raw : Object.fromEntries(Object.entries(raw).filter(([k]) => ['shortlist', 'quoteStatus', 'approvedBy', 'poNumber', 'submitShortlist', 'clientMessage', 'approvalNote', 'approvalFiles', 'notForUs', 'seenIds', 'mockupDecision', 'clientRequest', 'clientLogoUpload', 'addSeconds'].includes(k)));
   if (!staff && sc.linkClosed) return res.status(410).json({ error: 'This showcase has been closed.' });
   // While a quote is open the client's shortlist is locked.
   if (!staff && Array.isArray(b.shortlist) && ['sent', 'approved'].includes(sc.quoteStatus)) delete b.shortlist;
@@ -338,6 +409,34 @@ r.patch('/:slug', async (req, res) => {
       .slice(0, 5)
       .map((f) => ({ url: f.url, name: s(f.name || f.url.split('/').pop(), 120), at: new Date().toISOString() }));
   }
+  // Direct client logo / artwork upload before or after approval, with explicit Owner final flag
+  if (b.clientLogoUpload && typeof b.clientLogoUpload === 'object') {
+    const uFiles = (Array.isArray(b.clientLogoUpload.files) ? b.clientLogoUpload.files : [])
+      .filter((f) => f && typeof f.url === 'string' && (/^\/uploads\/[\w.-]+$/.test(f.url) || /^https?:\/\//i.test(f.url)))
+      .slice(0, 6)
+      .map((f) => ({
+        url: f.url,
+        name: s(f.name || f.url.split('/').pop(), 120),
+        finalForOwner: b.clientLogoUpload.finalForOwner === true,
+        at: new Date().toISOString(),
+        by: s(b.clientLogoUpload.name, 120) || sc.approvedBy || sc.clientName || 'Client',
+        note: s(b.clientLogoUpload.note, 300),
+      }));
+    if (uFiles.length) {
+      patch.clientLogos = [...uFiles, ...(sc.clientLogos || [])].slice(0, 20);
+      patch.approvalFiles = [...(sc.approvalFiles || []), ...uFiles].slice(-20);
+      patch.logoFinalForOwner = b.clientLogoUpload.finalForOwner === true;
+      patch.logoUpdatedAt = new Date().toISOString();
+      insert('activities', {
+        action: b.clientLogoUpload.finalForOwner ? 'Final logo confirmed for Owner' : 'Logo/files uploaded (Draft · in process)',
+        item: uFiles.map((f) => f.name).join(', '),
+        ref: sc.number,
+        customer: sc.company || sc.clientName,
+        by: uFiles[0].by,
+        at: new Date().toISOString(),
+      });
+    }
+  }
   if ('charges' in b) patch.charges = Math.max(0, Number(b.charges) || 0);
   if ('discountAmount' in b) patch.discountAmount = Math.max(0, Number(b.discountAmount) || 0);
   if (['auto', 'single', 'cgst_sgst', 'igst'].includes(b.taxMode)) patch.taxMode = b.taxMode === 'auto' ? '' : b.taxMode;
@@ -402,7 +501,9 @@ r.patch('/:slug', async (req, res) => {
       });
     }
   }
-  res.json(hydrateShowcase(updated, req.user));
+  const hydratedOut = hydrateShowcase(updated, req.user);
+  broadcastShowcaseUpdate(updated, hydratedOut);
+  res.json(hydratedOut);
 });
 
 r.post('/:slug/mockup', (req, res) => {
@@ -446,6 +547,8 @@ r.post('/:slug/mockup', (req, res) => {
 
     const brandingNote = s(b.brandingNote, 300);
     const clientActor = s(b.clientName, 120) || sc.approvedBy || sc.clientName || 'Client';
+    const finalForOwner = b.finalForOwner === true || b.finalForOwner === 'true';
+    const mockupFinalStatus = finalForOwner ? 'final_for_owner' : 'in_process_draft';
     const currentList = Array.isArray(sc.shortlist) ? [...sc.shortlist] : [];
     const idx = currentList.findIndex((x) => x.productId === productId);
     if (idx >= 0) {
@@ -454,6 +557,8 @@ r.post('/:slug/mockup', (req, res) => {
         mockupUrl,
         mockupStatus: staff ? 'pending' : 'client_design',
         mockupPlacement: placement,
+        finalForOwner,
+        mockupFinalStatus,
         ...(brandingNote ? { brandingNote } : {}),
       };
     } else {
@@ -466,6 +571,8 @@ r.post('/:slug/mockup', (req, res) => {
         mockupStatus: staff ? 'pending' : 'client_design',
         mockupFeedback: '',
         mockupPlacement: placement,
+        finalForOwner,
+        mockupFinalStatus,
       });
     }
 
@@ -478,18 +585,30 @@ r.post('/:slug/mockup', (req, res) => {
       productId,
       showcaseSlug: sc.slug,
       status: 'pending',
+      finalForOwner,
+      mockupFinalStatus,
       version: `v${existingCount + 1}`,
       imageUrl: mockupUrl,
       note: brandingNote || `Placed via ${staff ? 'Studio canvas' : 'Client board'}`,
       placement,
       clientSubmitted: !staff,
     });
+    insert('activities', {
+      action: finalForOwner ? 'Client mockup marked FINAL for Owner' : 'Client mockup saved (In-process draft)',
+      item: prod.name,
+      ref: sc.number,
+      customer: sc.company || sc.clientName,
+      by: clientActor,
+      at: new Date().toISOString(),
+    });
+    const hydratedMock = hydrateShowcase(updated, req.user);
+    broadcastShowcaseUpdate(updated, hydratedMock);
 
     res.status(201).json({
       ok: true,
       mockupUrl,
       mockup: mockupRow,
-      showcase: hydrateShowcase(updated, req.user),
+      showcase: hydratedMock,
     });
   });
 });

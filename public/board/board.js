@@ -4,6 +4,8 @@ const ORIGIN = BOOT.origin;
 const ALLOW_CLIENT_LOGO = BOOT.allowClientLogo;
 const V = BOOT.vendor;
 let sc = BOOT.showcase;
+let liveInvoices = [];
+const invoiceDownloadUrl = (invId) => ORIGIN + '/api/showcases/' + encodeURIComponent(sc.slug) + '/invoice' + (invId ? '?id=' + encodeURIComponent(invId) : '');
 
 const ui = { q: '', filter: 'all', cat: 'all', open: null, img: 0, sheet: false, quote: false, mockups: false };
 const $ = (id) => document.getElementById(id);
@@ -147,9 +149,19 @@ function renderBanners() {
       sc.quoteExpired ? 'Open quote' : 'Review & approve', 'openQuote()'));
   }
   if (approved()) {
+    const invBtn = liveInvoices.length
+      ? ' · <a href="' + esc(invoiceDownloadUrl(liveInvoices[0].id)) + '" target="_blank" rel="noopener" style="color:inherit;font-weight:700;text-decoration:underline">Download Invoice PDF</a>'
+      : ' · <a href="' + esc(invoiceDownloadUrl()) + '" target="_blank" rel="noopener" style="color:inherit;font-weight:700;text-decoration:underline">Download PDF</a>';
     out.push(banner('green', I.ccheck, 'Order confirmed · ' + money(s.total),
-      'Approved' + (sc.approvedBy ? ' by ' + esc(sc.approvedBy) : '') + (sc.approvedAt ? ' on ' + day(sc.approvedAt) : '') + '. ' + esc(V.name) + ' will keep you posted on production and delivery.',
+      'Approved' + (sc.approvedBy ? ' by ' + esc(sc.approvedBy) : '') + (sc.approvedAt ? ' on ' + day(sc.approvedAt) : '') + '. ' + esc(V.name) + ' will keep you posted on production and delivery.' + invBtn,
       'View order', 'openQuote()'));
+  }
+  if (ALLOW_CLIENT_LOGO) {
+    const uploadedLogos = (sc.clientLogos || []).length;
+    const logoSub = uploadedLogos
+      ? (sc.logoFinalForOwner ? 'Final logo confirmed for Owner review (' + uploadedLogos + ' file' + (uploadedLogos === 1 ? '' : 's') + '). You can still upload updated artwork anytime.' : 'Draft artwork uploaded (' + uploadedLogos + ' file' + (uploadedLogos === 1 ? '' : 's') + ') — sent into process. Confirm final with Owner when ready.')
+      : 'Upload your brand logo, PO or artwork directly from here and tell us if it is final for Owner review.';
+    out.push(banner('plain', I.clip, 'Brand logo & reference files', logoSub, uploadedLogos ? 'Upload / update files' : 'Upload logo / files', 'openUploadSheet()'));
   }
   if (approved() && (sc.deliveries || []).length) out.push(renderDelivery());
   if (status() === 'changes_requested') {
@@ -311,9 +323,38 @@ function renderProduct() {
   $('productFoot').style.display = foot.length ? '' : 'none';
 }
 
-// ---------- shortlist sheet (Review & send) ----------
-function openSheet() { renderSheet(); $('sheetBack').classList.add('open'); }
-function closeSheet() { $('sheetBack').classList.remove('open'); }
+// ---------- shortlist sheet & direct logo upload ----------
+function openSheet() { ui.sheetMode = 'shortlist'; renderSheet(); $('sheetBack').classList.add('open'); }
+function openUploadSheet() { ui.sheetMode = 'upload'; renderUploadSheet(); $('sheetBack').classList.add('open'); }
+function closeSheet() { ui.sheetMode = null; $('sheetBack').classList.remove('open'); }
+function renderUploadSheet() {
+  const logos = sc.clientLogos || [];
+  $('sheetHead').innerHTML = '<span>Upload brand logo & reference files</span>';
+  $('sheetBody').innerHTML = '<div style="padding:4px 0 12px"><div class="muted" style="font-size:13px;margin-bottom:10px">Upload your PNG/SVG/PDF logo, PO, or artwork directly. Every file reaches ' + esc(V.name) + ' right away.</div>'
+    + '<label class="b" style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;margin-bottom:10px">' + I.clip + ' <span id="upLogoLbl">Choose files (max 10 MB each)</span><input id="upLogoFiles" type="file" multiple hidden accept=".pdf,.png,.jpg,.jpeg,.webp,.zip,.ai,.cdr,.eps,.psd,.svg" onchange="$(\'upLogoLbl\').textContent=[...this.files].map(f=>f.name).join(\', \')||\'Choose files\'"></label>'
+    + '<div style="margin:8px 0"><div style="font-weight:600;font-size:13px;margin-bottom:6px">Is this final for Owner confirmation?</div>'
+    + '<label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:4px;cursor:pointer"><input type="radio" name="upFinalOwner" value="true" checked> <span><b>Yes, final for Owner</b> — confirm & lock logo</span></label>'
+    + '<label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer"><input type="radio" name="upFinalOwner" value="false"> <span><b>Draft / proceed ahead</b> — continue production without final lock</span></label></div>'
+    + '<textarea id="upLogoNote" rows="2" placeholder="Note about print size, placement, Pantone colour… (optional)"></textarea>'
+    + (logos.length ? '<div style="margin-top:12px"><small class="cat">Previously uploaded files</small><div class="files" style="margin-top:6px">' + logos.map((f) => '<a href="' + esc(img(f.url)) + '" target="_blank" rel="noopener">' + I.clip.replace('<svg', '<svg width="13" height="13"') + esc(f.name) + (f.finalForOwner ? ' · FINAL' : ' · Draft') + '</a>').join('') + '</div></div>' : '')
+    + '</div>';
+  $('sheetFoot').innerHTML = '<div class="fbtns" style="margin-top:0"><button class="b" onclick="closeSheet()">Cancel</button><button class="b brand grow" id="btnUploadLogoNow" onclick="submitLogoUpload()">Upload & Notify ' + esc(V.name) + '</button></div>';
+}
+async function submitLogoUpload() {
+  const input = $('upLogoFiles');
+  const picked = [...(input?.files || [])].slice(0, 6);
+  if (!picked.length) { toast('Please select at least one file.'); return; }
+  const btn = $('btnUploadLogoNow');
+  btn.disabled = true; btn.textContent = 'Uploading…';
+  try {
+    const files = [];
+    for (const f of picked) files.push(await upload(f));
+    const finalVal = document.querySelector('input[name="upFinalOwner"]:checked')?.value === 'true';
+    const note = ($('upLogoNote')?.value || '').trim();
+    const ok = await patch({ clientLogoUpload: { files, finalForOwner: finalVal, note, name: sc.approvedBy || sc.clientName || 'Client' } }, finalVal ? 'Final logo sent to Owner!' : 'Draft files uploaded & sent into process!');
+    if (ok) closeSheet();
+  } catch (e) { toast(e.message || 'Upload failed'); } finally { if ($('btnUploadLogoNow')) btn.disabled = false; }
+}
 function waLink(text) { return V.whatsapp ? 'https://wa.me/' + V.whatsapp + '?text=' + encodeURIComponent(text) : ''; }
 function shortlistText() {
   const s = sc.quoteSummary || {};
@@ -351,7 +392,10 @@ function renderQuote() {
   const s = sc.quoteSummary || {};
   const c = sc.client || {};
   const head = approved() ? 'Your order' : 'Your quote';
-  $('quoteHead').innerHTML = '<span>' + head + '</span><span class="sp"></span><button class="ghost" onclick="printQuote()">' + I.print.replace('<svg', '<svg width="14" height="14" style="vertical-align:-2px"') + ' PDF</button>';
+  const invUrl = invoiceDownloadUrl(liveInvoices[0]?.id);
+  $('quoteHead').innerHTML = '<span>' + head + '</span><span class="sp"></span>'
+    + '<a class="ghost" style="text-decoration:none" href="' + esc(invUrl) + '" target="_blank" rel="noopener">' + I.file.replace('<svg', '<svg width="14" height="14" style="vertical-align:-2px"') + (liveInvoices.length ? ' Invoice PDF' : ' Print / Invoice') + '</a>'
+    + '<button class="ghost" onclick="printQuote()">' + I.print.replace('<svg', '<svg width="14" height="14" style="vertical-align:-2px"') + ' Quote PDF</button>';
   const logo = V.logo ? '<span class="mark"><img src="' + esc(img(V.logo)) + '" alt=""></span>' : '<span class="mark">' + esc(V.initials) + '</span>';
   $('quoteBody').innerHTML = '<div class="doc"><div class="doc-h"><div class="doc-v">' + logo + '<div><b>' + esc(V.name) + '</b><div class="muted" style="font-size:12.5px">' + [V.phone, V.email].filter(Boolean).map(esc).join(' · ') + '</div>' + (V.gstin ? '<div class="muted" style="font-size:12.5px">GSTIN ' + esc(V.gstin) + '</div>' : '') + '</div></div>'
     + '<div class="doc-t"><b>Quotation</b><div>' + esc(sc.number || '') + ' · v' + (sc.quoteVersion || 1) + '</div><div>Date ' + day(sc.quoteSentAt || sc.updatedAt || sc.createdAt) + '</div>' + (sc.quoteValidUntil ? '<div' + (sc.quoteExpired && !approved() ? ' style="color:var(--bad)"' : '') + '>Valid till ' + day(sc.quoteValidUntil) + '</div>' : '') + '</div></div>'
@@ -436,7 +480,13 @@ async function decideMockup(pid, st) {
 function render() {
   renderHead(); renderBanners(); renderTools(); renderGrid(); renderBar();
   if (ui.open && $('productBack').classList.contains('open')) renderProduct();
-  if ($('sheetBack').classList.contains('open')) { if ((sc.shortlist || []).length && !locked()) renderSheet(); else closeSheet(); }
+  if ($('quoteBack').classList.contains('open')) renderQuote();
+  if ($('mockBack').classList.contains('open')) renderMockups();
+  if ($('sheetBack').classList.contains('open')) {
+    if (ui.sheetMode === 'upload') renderUploadSheet();
+    else if ((sc.shortlist || []).length && !locked()) renderSheet();
+    else closeSheet();
+  }
 }
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeProduct(); closeSheet(); closeQuote(); closeMockups(); if (typeof closeEditor === 'function') closeEditor(); } });
 document.querySelectorAll('.back').forEach((b) => b.addEventListener('click', (e) => { if (e.target === b) { b.classList.remove('open'); if (b.id === 'productBack') closeProduct(); } }));
@@ -625,11 +675,13 @@ async function saveClientMockup() {
     if (!blob) throw new Error('Could not export canvas image.');
     const method = document.getElementById('selMethod').value;
     const noteText = document.getElementById('txtBrandNote').value.trim();
+    const finalForOwner = document.getElementById('selFinalOwner')?.value !== 'false';
     const combinedNote = [method, noteText].filter(Boolean).join(' · ');
     const fd = new FormData();
     fd.append('file', blob, 'client-mockup.png');
     fd.append('productId', ed.product.id);
     fd.append('brandingNote', combinedNote);
+    fd.append('finalForOwner', String(finalForOwner));
     fd.append('clientName', sc.approvedBy || sc.clientName || 'Client');
     fd.append('placement', JSON.stringify({ x: ed.x, y: ed.y, scale: ed.scale, rotation: ed.rot, opacity: ed.alpha, blend: ed.blend }));
     const r = await fetch('/api/showcases/' + encodeURIComponent(sc.slug) + '/mockup', { method: 'POST', body: fd });
@@ -638,11 +690,47 @@ async function saveClientMockup() {
     sc = data.showcase;
     closeEditor();
     render();
-    toast('Logo mockup saved to proposal!');
+    toast(finalForOwner ? 'Final mockup sent for Owner confirmation!' : 'Mockup saved in draft — sent ahead into process!');
   } catch (err) {
     toast(err.message || 'Could not save mockup');
   } finally {
     btn.disabled = false; btn.textContent = 'Save Mockup to Proposal';
   }
 }
+
+// ---------- real-time two-way sync (Socket.io + 4s lightweight fallback) ----------
+let _lastSyncSig = '';
+async function refreshLiveShowcase() {
+  if (busy || document.visibilityState === 'hidden') return;
+  try {
+    const r = await fetch('/api/showcases/' + encodeURIComponent(sc.slug) + '/live');
+    if (!r.ok) return;
+    const d = await r.json();
+    if (!d?.showcase) return;
+    const sig = JSON.stringify([d.showcase.updatedAt, d.showcase.quoteStatus, d.showcase.quoteVersion, d.showcase.discountPct, d.showcase.discountAmount, d.showcase.charges, d.showcase.productIds, d.showcase.customPrices, d.invoices]);
+    if (sig !== _lastSyncSig) {
+      _lastSyncSig = sig;
+      sc = d.showcase;
+      liveInvoices = d.invoices || [];
+      render();
+    }
+  } catch {}
+}
+refreshLiveShowcase();
+try {
+  if (typeof io === 'function') {
+    const sock = io(ORIGIN, { transports: ['websocket', 'polling'] });
+    sock.on('connect', () => sock.emit('watch:showcase', sc.slug));
+    sock.on('showcase:updated', (payload) => {
+      if (payload?.showcase && payload.showcase.slug === sc.slug) {
+        sc = payload.showcase;
+        if (Array.isArray(payload.invoices)) liveInvoices = payload.invoices;
+        render();
+      } else {
+        refreshLiveShowcase();
+      }
+    });
+  }
+} catch {}
+setInterval(() => { refreshLiveShowcase(); }, 4000);
 
