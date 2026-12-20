@@ -40,6 +40,9 @@ test('Koncept App Backend Security, RBAC, Concurrency & Reliability Suite', { sk
   process.env.DEV_ADMIN_LOGIN_ID ||= 'piyushassudani';
   process.env.DEV_ADMIN_EMAIL ||= 'piyushassudani96@gmail.com';
   process.env.DEV_ADMIN_PASSWORD ||= '9413879444';
+  process.env.EXTRA_ADMIN_NAME ||= 'Workspace Admin';
+  process.env.EXTRA_ADMIN_EMAIL ||= 'extra.admin@example.com';
+  process.env.EXTRA_ADMIN_PASSWORD ||= 'ExtraAdmin@123';
 
   const dbMod = await import('../lib/db.js');
   const seedMod = await import('../lib/seedData.js');
@@ -384,6 +387,18 @@ test('Koncept App Backend Security, RBAC, Concurrency & Reliability Suite', { sk
     })).json();
     assert.ok(pBypass.token);
     assert.equal(pBypass.requires2fa, undefined);
+
+    // Seeded EXTRA_ADMIN_* also logs in directly with 2FA disabled even when requireTwoFactor is true
+    const extraLogin = await (await fetch(`${BASE}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'extra.admin@example.com', password: 'ExtraAdmin@123' }),
+    })).json();
+    assert.ok(extraLogin.token);
+    assert.equal(extraLogin.requires2fa, undefined);
+    assert.equal(extraLogin.user.twoFactorEnabled, false);
+    assert.equal(extraLogin.user.workspaceRole, 'Owner');
+
     await fetch(`${BASE}/api/workspace/settings`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', ...AUTH },
