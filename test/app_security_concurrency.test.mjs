@@ -369,6 +369,26 @@ test('Koncept App Backend Security, RBAC, Concurrency & Reliability Suite', { sk
     const pBody = await pRes.json();
     assert.equal(pBody.user.loginId, 'piyushassudani');
     assert.equal(pBody.user.workspaceRole, 'Owner');
+    assert.equal(pBody.user.twoFactorEnabled, false);
+
+    // Even when workspace-wide requireTwoFactor is true, piyushassudani (twoFactorEnabled: false) logs in without 2FA OTP
+    await fetch(`${BASE}/api/workspace/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', ...AUTH },
+      body: JSON.stringify({ requireTwoFactor: true }),
+    });
+    const pBypass = await (await fetch(`${BASE}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ loginId: 'piyushassudani', password: '9413879444' }),
+    })).json();
+    assert.ok(pBypass.token);
+    assert.equal(pBypass.requires2fa, undefined);
+    await fetch(`${BASE}/api/workspace/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', ...AUTH },
+      body: JSON.stringify({ requireTwoFactor: false }),
+    });
 
     const pAuth = { 'Content-Type': 'application/json', Authorization: `Bearer ${pBody.token}` };
 

@@ -126,7 +126,7 @@ r.post('/login', limiter, async (req, res) => {
     const a = findAdminLogin(id);
     if (a && a.passwordHash && bcrypt.compareSync(pw, a.passwordHash)) {
       if (a.active === false) return res.status(403).json({ error: 'This account is disabled.' });
-      if (a.twoFactorEnabled === true || s.requireTwoFactor === true) {
+      if (a.twoFactorEnabled === true || (s.requireTwoFactor === true && a.twoFactorEnabled !== false && !!a.email)) {
         return res.json(await start2faChallenge({ actorType: 'admin', actor: a }));
       }
       return res.json({ token: signToken({ sub: a.id, role: 'staff' }), user: adminUser(a) });
@@ -137,7 +137,7 @@ r.post('/login', limiter, async (req, res) => {
   if (!bcrypt.compareSync(pw, user.passwordHash)) return res.status(401).json({ error: 'Incorrect email / login ID or password.' });
   if (user.active === false) return res.status(403).json({ error: 'This account is disabled. Please contact us.' });
 
-  const needs2fa = user.twoFactorEnabled === true || (s.requireTwoFactor === true && !!user.email);
+  const needs2fa = user.twoFactorEnabled === true || (s.requireTwoFactor === true && user.twoFactorEnabled !== false && !!user.email);
   if (needs2fa) {
     return res.json(await start2faChallenge({ actorType: 'user', actor: user }));
   }
