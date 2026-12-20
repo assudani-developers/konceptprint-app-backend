@@ -53,13 +53,19 @@ const findAdminLogin = (id) => {
   return col('admins').find((x) => String(x.email || '').toLowerCase() === v || (x.loginId && String(x.loginId).toLowerCase() === v));
 };
 
+const RESET_COOLDOWN_MS = Number(process.env.RESET_COOLDOWN_MS ?? (process.env.NODE_ENV === 'test' ? 1000 : 120_000));
+const RESET_HOURLY_MAX = Number(process.env.RESET_HOURLY_MAX ?? (process.env.NODE_ENV === 'test' ? 10 : 3));
+const RESEND_2FA_COOLDOWN_MS = Number(process.env.RESEND_2FA_COOLDOWN_MS ?? (process.env.NODE_ENV === 'test' ? 1000 : 45_000));
+const resetSendHistory = new Map();
+
 async function start2faChallenge({ actorType, actor }) {
   const otp = String(crypto.randomInt(100000, 1000000));
   const challengeToken = crypto.randomBytes(20).toString('hex');
-  const expiresAt = Date.now() + 10 * 60e3;
+  const now = Date.now();
+  const expiresAt = now + 10 * 60e3;
   // Prune expired challenges
   for (const row of [...col('resets')]) {
-    if (row.kind === '2fa' && row.expiresAt < Date.now()) remove('resets', row.id);
+    if (row.kind === '2fa' && row.expiresAt < now) remove('resets', row.id);
   }
   insert('resets', {
     kind: '2fa',
@@ -69,6 +75,8 @@ async function start2faChallenge({ actorType, actor }) {
     email: actor.email,
     otpHash: hashOtp(otp),
     attempts: 0,
+    createdAt: now,
+    lastSentAt: now,
     expiresAt,
   });
   const mailRes = await send2faCodeEmail({ to: actor.email, name: actor.name, code: otp });
@@ -174,8 +182,18 @@ r.post('/resend-2fa', otpLimiter, async (req, res) => {
   const challengeToken = clean(req.body.challengeToken);
   const ch = col('resets').find((x) => x.kind === '2fa' && x.challengeToken === challengeToken);
   if (!ch) return res.status(404).json({ error: 'Session expired. Please sign in again.' });
+  const now = Date.now();
+  const lastSent = Number(ch.lastSentAt || ch.createdAt || 0);
+  if (RESEND_2FA_COOLDOWN_MS > 0 && lastSent && now - lastSent < RESEND_2FA_COOLDOWN_MS) {
+    const retryAfterSec = Math.max(1, Math.ceil((RESEND_2FA_COOLDOWN_MS - (now - lastSent)) / 1000));
+    res.setHeader('Retry-After', String(retryAfterSec));
+    return res.status(429).json({
+      error: `Verification code already sent. Please wait ${retryAfterSec}s before requesting another code.`,
+      retryAfterSec,
+    });
+  }
   const otp = String(crypto.randomInt(100000, 1000000));
-  update('resets', ch.id, { otpHash: hashOtp(otp), attempts: 0, expiresAt: Date.now() + 10 * 60e3 });
+  update('resets', ch.id, { otpHash: hashOtp(otp), attempts: 0, lastSentAt: now, expiresAt: now + 10 * 60e3 });
   const actor = ch.actorType === 'admin' ? col('admins').find((x) => x.id === ch.actorId) : findById('users', ch.actorId);
   const mailRes = await send2faCodeEmail({ to: ch.email, name: actor?.name || '', code: otp });
   res.json({
@@ -291,6 +309,50 @@ r.post('/forgot-password', otpLimiter, async (req, res) => {
   let mailDelivered = false;
   let testOtp;
   if (actor && /^\S+@\S+\.\S+$/.test(targetEmail)) {
+    const now = Date.now();
+    const actorLoginId = String(actor.loginId || '').toLowerCase();
+    const matchesActor = (x) =>
+      x.kind === 'reset' &&
+      (x.actorId === actor.id ||
+        String(x.email || '').toLowerCase() === targetEmail ||
+        (actorLoginId && String(x.loginId || '').toLowerCase() === actorLoginId));
+
+    // Prune expired reset rows across the table, and inspect any active row for this user.
+    const activeRows = [];
+    for (const row of [...col('resets')]) {
+      if (row.kind !== 'reset') continue;
+      if (Number(row.expiresAt || 0) < now) {
+        remove('resets', row.id);
+      } else if (matchesActor(row)) {
+        activeRows.push(row);
+      }
+    }
+    activeRows.sort((x, y) => Number(y.createdAt || y.expiresAt || 0) - Number(x.createdAt || x.expiresAt || 0));
+    const latestActive = activeRows[0];
+    const latestSentAt = Number(latestActive?.createdAt || (latestActive?.expiresAt ? latestActive.expiresAt - 15 * 60e3 : 0));
+    if (latestActive && RESET_COOLDOWN_MS > 0 && latestSentAt > 0 && now - latestSentAt < RESET_COOLDOWN_MS) {
+      const retryAfterSec = Math.max(1, Math.ceil((RESET_COOLDOWN_MS - (now - latestSentAt)) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      return res.status(429).json({
+        error: `Reset code already sent. Please check your inbox or wait ${retryAfterSec}s before requesting another code.`,
+        retryAfterSec,
+      });
+    }
+
+    const hourAgo = now - 60 * 60e3;
+    const recentSends = (resetSendHistory.get(actor.id) || []).filter((ts) => ts > hourAgo);
+    if (recentSends.length >= RESET_HOURLY_MAX) {
+      const retryAfterSec = Math.max(60, Math.ceil((recentSends[0] + 60 * 60e3 - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      return res.status(429).json({
+        error: 'Too many password reset requests for this account. Please use the latest code in your inbox or try again later.',
+        retryAfterSec,
+      });
+    }
+
+    // Replace any older active reset rows so only the newest OTP can ever be validated.
+    for (const old of activeRows) remove('resets', old.id);
+
     const otp = String(crypto.randomInt(100000, 1000000));
     insert('resets', {
       kind: 'reset',
@@ -300,8 +362,12 @@ r.post('/forgot-password', otpLimiter, async (req, res) => {
       actorId: actor.id,
       otpHash: hashOtp(otp),
       attempts: 0,
-      expiresAt: Date.now() + 15 * 60e3,
+      createdAt: now,
+      expiresAt: now + 15 * 60e3,
     });
+    recentSends.push(now);
+    resetSendHistory.set(actor.id, recentSends);
+
     const m = await sendEmail({
       to: targetEmail,
       subject: `${otp} — FlowKase password reset`,
@@ -321,19 +387,28 @@ r.post('/forgot-password', otpLimiter, async (req, res) => {
 
 r.post('/reset-password', otpLimiter, (req, res) => {
   const id = clean(req.body.email || req.body.loginId).toLowerCase();
-  const otp = clean(req.body.code || req.body.otp);
+  const otp = clean(req.body.code || req.body.otp).replace(/\s+/g, '');
   const pw = req.body.password || '';
   if (!id || !/^\d{6}$/.test(otp) || pw.length < 6) return res.status(400).json({ error: 'Email or Login ID, 6-digit code, and 6+ char password are required.' });
-  const row = col('resets').find((x) => x.kind === 'reset' && (x.email === id || (x.loginId && x.loginId.toLowerCase() === id)));
-  if (!row || row.expiresAt < Date.now() || (row.attempts || 0) >= 5) {
-    if (row) remove('resets', row.id);
+  const now = Date.now();
+  const matches = col('resets')
+    .filter((x) => x.kind === 'reset' && (String(x.email || '').toLowerCase() === id || (x.loginId && String(x.loginId).toLowerCase() === id)))
+    .sort((a, b) => Number(b.createdAt || b.expiresAt || 0) - Number(a.createdAt || a.expiresAt || 0));
+  const row = matches[0];
+  if (!row || row.expiresAt < now || (row.attempts || 0) >= 5) {
+    for (const stale of matches) remove('resets', stale.id);
     return res.status(400).json({ error: 'Reset code expired or invalid. Request a new code.' });
   }
   if (!otpEqual(hashOtp(otp), row.otpHash)) {
     update('resets', row.id, { attempts: (row.attempts || 0) + 1 });
     return res.status(401).json({ error: 'Invalid reset code.' });
   }
-  remove('resets', row.id);
+  for (const x of [...col('resets')]) {
+    if (x.kind === 'reset' && (x.actorId === row.actorId || String(x.email || '').toLowerCase() === String(row.email || '').toLowerCase())) {
+      remove('resets', x.id);
+    }
+  }
+  resetSendHistory.delete(row.actorId);
   const hash = bcrypt.hashSync(pw, 10);
   if (row.actorType === 'admin') update('admins', row.actorId, { passwordHash: hash });
   else update('users', row.actorId, { passwordHash: hash });

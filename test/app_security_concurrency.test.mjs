@@ -551,6 +551,74 @@ test('Koncept App Backend Security, RBAC, Concurrency & Reliability Suite', { sk
     assert.equal(pAfterCancel[0].nonGstStock, 20);
   });
 
+  await t.test('5f. Password reset replaces stale OTP rows, enforces cooldown & validates only newest OTP', async () => {
+    const email = `resetcheck${testRunId}@example.com`;
+    const reg = await (await fetch(`${BASE}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Reset Tester', email, password: 'OldPassword@1' }),
+    })).json();
+    assert.ok(reg.token);
+
+    // 1. First reset request succeeds and issues OTP #1
+    const r1Res = await fetch(`${BASE}/api/auth/forgot-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email }),
+    });
+    assert.equal(r1Res.status, 200);
+    const r1 = await r1Res.json();
+    assert.match(String(r1.testOtp || ''), /^\d{6}$/);
+
+    // 2. Immediate repeat within cooldown is throttled (429) so automated crawlers cannot blast inbox
+    const cdRes = await fetch(`${BASE}/api/auth/forgot-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email }),
+    });
+    assert.equal(cdRes.status, 429);
+    const cdBody = await cdRes.json();
+    assert.ok(Number(cdBody.retryAfterSec) >= 1);
+
+    // 3. After test cooldown elapses, second request replaces OTP #1 with OTP #2
+    await wait(1150);
+    const r2Res = await fetch(`${BASE}/api/auth/forgot-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email }),
+    });
+    assert.equal(r2Res.status, 200);
+    const r2 = await r2Res.json();
+    assert.match(String(r2.testOtp || ''), /^\d{6}$/);
+
+    // 4. Stale OTP #1 (if distinct) must be rejected instead of matching oldest row
+    if (r1.testOtp !== r2.testOtp) {
+      const staleRes = await fetch(`${BASE}/api/auth/reset-password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, code: r1.testOtp, password: 'NewPassword@2' }),
+      });
+      assert.equal(staleRes.status, 401);
+    }
+
+    // 5. Latest OTP #2 succeeds and updates the password
+    const okRes = await fetch(`${BASE}/api/auth/reset-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, code: r2.testOtp, password: 'NewPassword@2' }),
+    });
+    assert.equal(okRes.status, 200);
+
+    const loginRes = await fetch(`${BASE}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, password: 'NewPassword@2' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const loginBody = await loginRes.json();
+    assert.ok(loginBody.token);
+  });
+
   await t.test('6. Auth rate limiting & gzip backup verification', async () => {
     let saw429 = false;
     for (let i = 0; i < 30; i++) {
