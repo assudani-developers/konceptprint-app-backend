@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { col, getSettings, insert, findById, update } from '../lib/db.js';
 import { optionalUser } from '../lib/auth.js';
 import { unitPrice, priceView, round2 } from '../lib/pricing.js';
+import { inCategory, isUnlimited } from '../lib/productCats.js';
 import { findCoupon, checkCoupon, priceLines } from '../lib/commerce.js';
 import { getOrLoadWithStampedeGuard } from '../lib/infra/redisClient.js';
 import { fillSettingsPlaceholders, policyUrlsMap, resolvePolicySlug } from '../lib/policyPage.js';
@@ -15,7 +16,7 @@ export function ratingFor(productId) {
 }
 
 // Out of stock and set to "hide from clients" — or how many days until it's ready.
-export const outOfStock = (p) => p.trackStock === true && Math.floor(Number(p.stock) || 0) <= 0;
+export const outOfStock = (p) => p.unlimitedStock !== true && p.trackStock === true && Math.floor(Number(p.stock) || 0) <= 0;
 export const isHiddenWhenOut = (p) => p.whenOut === 'hide' && outOfStock(p);
 export const readyNote = (p) => (outOfStock(p) && p.whenOut === 'ready' && Number(p.readyInDays) > 0 ? `Ready in ${Math.floor(Number(p.readyInDays))} days` : '');
 export const withMeta = (p, user) => {
@@ -24,7 +25,7 @@ export const withMeta = (p, user) => {
   const priced = { ...p, ...view };
   const sorted = [...view.tiers].sort((a, b) => a.min - b.min);
   // Team-only details never leave the workspace.
-  const { resellerTiers, supplierId, supplierPrice, internalNotes, driveFolder, rackShelf, sampleLocation, sampleCodes, costPrice, openingStock, ...pub } = priced;
+  const { resellerTiers, priceLists, recipe, supplierId, supplierPrice, internalNotes, driveFolder, rackShelf, sampleLocation, sampleCodes, costPrice, openingStock, ...pub } = priced;
   const blankSorted = [...(view.blankTiers || [])].sort((a, b) => a.min - b.min);
   const blank = blankSorted.length
     ? { blankMinQty: blankSorted[0].min, blankFrom: unitPrice(priced, blankSorted.at(-1).min, {}, 'blank'), blankStartingAt: unitPrice(priced, blankSorted[0].min, {}, 'blank') }
@@ -39,7 +40,7 @@ export const withMeta = (p, user) => {
     lowestUnit: unitPrice(priced, sorted.at(-1)?.min || 1),
     retailLowestUnit: view.retailTiers ? unitPrice(p, [...p.tiers].sort((a, b) => b.min - a.min)[0]?.min || 1) : undefined,
     minQty: sorted[0]?.min || 1,
-    inStock: !p.trackStock || p.stock >= (sorted[0]?.min || 1),
+    inStock: isUnlimited(p) || !p.trackStock || p.stock >= (sorted[0]?.min || 1),
     stock: p.trackStock ? p.stock : null,
     gstStock: p.trackStock ? (p.gstStock ?? p.stock ?? 0) : 0,
     nonGstStock: p.trackStock ? (p.nonGstStock ?? 0) : 0,
@@ -61,7 +62,7 @@ r.get('/categories', async (_req, res) => {
   const out = await getOrLoadWithStampedeGuard('api:categories', 60, async () => {
     const products = col('products').filter((p) => p.active);
     return col('categories').filter((c) => c.active).sort((a, b) => a.order - b.order)
-      .map((c) => ({ ...c, count: products.filter((p) => p.categoryId === c.id).length }));
+      .map((c) => ({ ...c, count: products.filter((p) => inCategory(p, c.id)).length }));
   });
   res.json(out);
 });
@@ -72,7 +73,7 @@ r.get('/products', async (req, res) => {
     let list = col('products').filter((p) => p.active && (req.user ? true : !isHiddenWhenOut(p)));
     if (category) {
       const cat = col('categories').find((c) => c.slug === category || c.id === category);
-      list = list.filter((p) => p.categoryId === cat?.id);
+      list = list.filter((p) => inCategory(p, cat?.id));
     }
     if (ids) {
       const set = new Set(String(ids).split(','));

@@ -8,6 +8,7 @@ import { isTokenRevoked } from '../lib/infra/redisClient.js';
 import { withMeta, isHiddenWhenOut } from './catalog.js';
 import { UPLOAD_DIR } from './uploads.js';
 import { unitPrice, round2 } from '../lib/pricing.js';
+import { withPriceList, PRICE_LIST_IDS } from '../lib/productCats.js';
 import { quoteTotals, gstMode, quoteExpired, amountInWords, DEFAULT_QUOTE_TERMS, last10, giftBuild } from '../lib/showkaseLogic.js';
 import { rateLimit } from '../lib/rateLimit.js';
 import { emitRealtime } from '../lib/infra/realtime.js';
@@ -54,7 +55,7 @@ export function keepMockupHistory(oldList = [], newList = []) {
 
 export function hydrateShowcase(sc, user) {
   const allProducts = col('products').filter((p) => p.active);
-  const byId = Object.fromEntries(allProducts.map((p) => [p.id, withMeta(p, user)]));
+  const byId = Object.fromEntries(allProducts.map((p) => [p.id, withMeta(withPriceList(p, sc.priceList), user)]));
   const picked = new Set((sc.shortlist || []).map((i) => i.productId));
   const products = (sc.productIds || [])
     .map((id) => byId[id])
@@ -69,16 +70,20 @@ export function hydrateShowcase(sc, user) {
   const shortlist = (sc.shortlist || []).map((item) => {
     const prod = byId[item.productId];
     if (!prod) return null;
-    const qty = Math.max(prod.minQty || 1, Math.floor(Number(item.qty) || prod.minQty || 1));
+    // The team can edit a quote line: exact qty (even below MOQ), own rate, name, GST % and HSN.
+    const qty = item.exactQty ? Math.max(1, Math.floor(Number(item.qty) || 1)) : Math.max(prod.minQty || 1, Math.floor(Number(item.qty) || prod.minQty || 1));
     const custom = sc.customPrices?.[prod.id];
-    const unit = custom != null ? Number(custom) : unitPrice(prod, qty, item.selections || {});
+    const unit = item.unitOverride != null ? Number(item.unitOverride) : custom != null ? Number(custom) : unitPrice(prod, qty, item.selections || {});
     return {
       ...item,
       qty,
       unit,
       total: round2(unit * qty),
-      productName: item.lineLabel ? `${prod.name} — ${item.lineLabel}` : prod.name,
+      productName: item.nameOverride || (item.lineLabel ? `${prod.name} — ${item.lineLabel}` : prod.name),
       baseProductName: prod.name,
+      gstRate: item.gstOverride != null ? Number(item.gstOverride) : (prod.gstRate ?? null),
+      hsn: item.hsnOverride || prod.hsn || '',
+      edited: item.unitOverride != null || !!item.nameOverride || item.gstOverride != null || !!item.hsnOverride || !!item.exactQty,
       productImage: prod.images?.[0] || '',
       unitLabel: prod.unitLabel || 'pcs',
       minQty: prod.minQty || 1,
@@ -94,7 +99,7 @@ export function hydrateShowcase(sc, user) {
   const split = sc.taxMode ? sc.taxMode !== 'single' : settings.cgstSgst !== false;
   const mode = !split ? 'single' : (sc.taxMode && sc.taxMode !== 'auto' ? sc.taxMode : gstMode(indian, settings.gstin, sc.clientGstin));
   const totals = quoteTotals(
-    shortlist.map((x) => ({ amount: x.total, tax_rate: byId[x.productId]?.gstRate ?? null })),
+    shortlist.map((x) => ({ amount: x.total, tax_rate: x.gstRate ?? null })),
     {
       discount: round2((subtotal * discountPct) / 100) + Math.max(0, Number(sc.discountAmount) || 0),
       charges: Math.max(0, Number(sc.charges) || 0),
@@ -284,6 +289,7 @@ r.post('/', requireStaff, (req, res) => {
     discountPct: Math.max(0, Math.min(50, Number(b.discountPct) || 0)),
     validityDays: Math.max(1, Math.min(90, Number(b.validityDays) || Number(getSettings().quoteValidityDays) || 14)),
     customerId: s(b.customerId, 60),
+    priceList: PRICE_LIST_IDS.includes(b.priceList) ? b.priceList : (PRICE_LIST_IDS.includes(findById('customers', s(b.customerId, 60))?.priceList) ? findById('customers', s(b.customerId, 60)).priceList : ''),
     clientGstin: s(b.clientGstin, 20).toUpperCase(),
     source: ['whatsapp', 'website', 'team'].includes(b.source) ? b.source : 'team',
     createdBy: req.staff?.id || req.user?.id || '',
@@ -335,6 +341,17 @@ r.post('/:slug/duplicate', requireStaff, (req, res) => {
   });
   res.json({ ...hydrateShowcase(sc, req.user), skipped, products: productIds.length });
 });
+
+function lineEdits(i) {
+  const n = (v) => (v === '' || v == null || !Number.isFinite(Number(v)) ? null : Number(v));
+  const out = {};
+  if (n(i.unitOverride) != null && n(i.unitOverride) >= 0) out.unitOverride = Math.round(n(i.unitOverride) * 100) / 100;
+  if (n(i.gstOverride) != null && n(i.gstOverride) >= 0 && n(i.gstOverride) <= 28) out.gstOverride = n(i.gstOverride);
+  if (s(i.nameOverride, 160)) out.nameOverride = s(i.nameOverride, 160);
+  if (s(i.hsnOverride, 12)) out.hsnOverride = s(i.hsnOverride, 12);
+  if (i.exactQty === true) out.exactQty = true;
+  return out;
+}
 
 r.patch('/:slug', async (req, res) => {
   const sc = col('showcases').find((x) => x.slug === req.params.slug || x.id === req.params.slug);
@@ -444,6 +461,7 @@ r.patch('/:slug', async (req, res) => {
   if (staff && typeof b.mockupsOff === 'boolean') patch.mockupsOff = b.mockupsOff;
   if (staff && typeof b.linkClosed === 'boolean') { patch.linkClosed = b.linkClosed; patch.linkClosedAt = b.linkClosed ? new Date().toISOString() : ''; }
   if (b.submitShortlist === true) patch.shortlistSubmittedAt = new Date().toISOString();
+  if (staff && 'priceList' in b) patch.priceList = PRICE_LIST_IDS.includes(b.priceList) ? b.priceList : '';
   if ('discountPct' in b) patch.discountPct = Math.max(0, Math.min(50, Number(b.discountPct) || 0));
   if (Array.isArray(b.productIds)) patch.productIds = b.productIds.map((x) => s(x, 60)).filter(Boolean);
   if (Array.isArray(b.giftBoxIds)) patch.giftBoxIds = b.giftBoxIds.map((x) => s(x, 60)).filter(Boolean);
@@ -478,7 +496,16 @@ r.patch('/:slug', async (req, res) => {
       ...(s(i.lineLabel, 60) ? { lineLabel: s(i.lineLabel, 60) } : {}),
       ...(i.mockupApprovedVia ? { mockupApprovedVia: s(i.mockupApprovedVia, 20), mockupApprovedBy: s(i.mockupApprovedBy, 120) } : {}),
       clientUnit: i.clientUnit != null && Number.isFinite(Number(i.clientUnit)) ? Number(i.clientUnit) : undefined,
+      ...lineEdits(i),
     })).filter((i) => i.productId);
+    // Line edits (own rate, name, GST, HSN, exact qty) are the team's: a client's save keeps what was there.
+    if (!staff) {
+      const before = new Map((sc.shortlist || []).map((l) => [`${l.productId}|${l.lineLabel || ''}`, l]));
+      patch.shortlist = patch.shortlist.map((l) => {
+        const { unitOverride, nameOverride, gstOverride, hsnOverride, exactQty, ...rest } = l;
+        return { ...rest, ...lineEdits(before.get(`${l.productId}|${l.lineLabel || ''}`) || {}) };
+      });
+    }
     const changed = patch.shortlist.some((i) => i.mockupStatus === 'changes' || i.mockupStatus === 'approved');
     if (changed) patch.mockupUpdatedAt = new Date().toISOString();
   }
@@ -621,6 +648,7 @@ r.delete('/:slug', requireStaff, (req, res) => {
 });
 
 // ---- Gift box a client builds themselves (public link /gift/:id) ----
+const giftInvite = (box, token) => (token ? col('giftInvites').find((x) => x.token === String(token).slice(0, 40) && x.boxId === box.id) : null);
 const giftProduct = (id) => { const p = findById('products', id); return p && p.active !== false ? p : null; };
 function giftBoxPublic(box) {
   return {
@@ -636,25 +664,33 @@ function giftBoxPublic(box) {
 r.get('/gift-box/:id', (req, res) => {
   const box = findById('giftBoxes', req.params.id);
   if (!box || box.active === false) return res.status(404).json({ error: 'This gift box is not available.' });
-  res.json(giftBoxPublic(box));
+  const inv = giftInvite(box, req.query.i);
+  if (inv) update('giftInvites', inv.id, { opened: (Number(inv.opened) || 0) + 1, lastOpenedAt: new Date().toISOString() });
+  res.json({ ...giftBoxPublic(box), ...(inv ? { name: inv.title || box.name, invite: { clientName: inv.clientName, company: inv.company, qty: inv.qty || 0 } } : {}) });
 });
 r.post('/gift-box/:id/build', rateLimit({ tier: 'giftBuild', windowMs: 10 * 60e3, max: 20 }), (req, res) => {
   const box = findById('giftBoxes', req.params.id);
   if (!box || box.active === false) return res.status(404).json({ error: 'This gift box is not available.' });
   const b = req.body || {};
-  const name = s(b.name, 120); const phone = s(b.phone, 20); const email = s(b.email, 120);
+  // A personal link sent by the team already knows the client: no details needed from them.
+  const inv = giftInvite(box, b.invite);
+  const name = inv ? (inv.clientName || inv.company) : s(b.name, 120);
+  const phone = inv ? inv.phone : s(b.phone, 20);
+  const email = inv ? inv.email : s(b.email, 120);
+  if (inv) b.company = inv.company;
   if (!name) return res.status(400).json({ error: 'Please add your name.' });
-  if (last10(phone).length < 10 && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return res.status(400).json({ error: 'Please add a mobile number or email.' });
+  if (!inv && last10(phone).length < 10 && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return res.status(400).json({ error: 'Please add a mobile number or email.' });
   const calc = giftBuild(box, Array.isArray(b.picks) ? b.picks : [], b.qty, (id, q) => { const p = giftProduct(id); return p ? unitPrice(p, q) : null; });
   if (calc.problems.length) return res.status(400).json({ error: calc.problems[0], problems: calc.problems });
   const lines = calc.lines.map((l) => ({ ...l, name: giftProduct(l.productId)?.name || '' }));
   const summary = lines.map((l) => `${l.slotLabel}: ${l.name}`).join('; ');
   const build = insert('giftBuilds', {
-    number: code('GB'), boxId: box.id, boxName: box.name, name, phone, email, company: s(b.company, 120), note: s(b.note, 600),
+    number: code('GB'), boxId: box.id, boxName: inv?.title || box.name, inviteId: inv?.id || '', customerId: inv?.customerId || '', name, phone, email, company: s(b.company, 120), note: s(b.note, 600),
     qty: calc.qty, perBox: calc.perBox, total: calc.total, packaging: calc.packaging, lines, status: 'new',
   });
-  insert('leads', {
-    name, company: build.company, phone, email, source: 'Gift box builder', stage: 'new', temperature: 'hot', value: calc.total,
+  if (inv?.leadId && findById('leads', inv.leadId)) update('leads', inv.leadId, { stage: 'new', value: calc.total, requirement: `${calc.qty} × ${build.boxName} (${summary})`, giftBuildId: build.id });
+  else insert('leads', {
+    name, contactName: name, company: build.company, phone, email, source: 'Gift box builder', stage: 'new', temperature: 'hot', value: calc.total,
     requirement: `${calc.qty} × ${box.name} (${summary})`, tags: ['gift box'], giftBuildId: build.id,
     message: `Built ${box.name}: ${summary}. ${calc.qty} boxes at ₹${calc.perBox} each.${build.note ? ` Note: ${build.note}` : ''}`,
   });

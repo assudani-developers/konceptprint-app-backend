@@ -11,3 +11,5 @@ backups/
 *.log
 .wwebjs_auth/
 .wwebjs_cache/
+__pycache__/
+*.pyc

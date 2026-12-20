@@ -430,7 +430,8 @@ function renderQuoteFoot() {
     + '<div class="fbtns"><button class="b ok grow" id="apBtn" onclick="approveQuote()">' + I.check + ' Approve quote · ' + money((sc.quoteSummary || {}).total) + '</button><button class="b" onclick="quoteMode=\'changes\';renderQuoteFoot()">Ask for changes</button></div>';
 }
 async function approveQuote() {
-  const name = ($('cname').value || '').trim();
+  // We already know who the client is: they don't have to type their name again.
+  const name = ($('cname').value || '').trim() || sc.clientName || sc.company || '';
   if (!name) { toast('Please add your name to approve.'); $('cname').focus(); return; }
   const btn = $('apBtn'); btn.disabled = true; btn.textContent = 'Approving…';
   try {
@@ -673,7 +674,7 @@ async function saveClientMockup() {
     const blob = await new Promise((res) => canvasEl.toBlob(res, 'image/png'));
     redrawCanvas(false);
     if (!blob) throw new Error('Could not export canvas image.');
-    const method = document.getElementById('selMethod').value;
+    const method = document.getElementById('selMethod')?.value || '';
     const noteText = document.getElementById('txtBrandNote').value.trim();
     const finalForOwner = document.getElementById('selFinalOwner')?.value !== 'false';
     const combinedNote = [method, noteText].filter(Boolean).join(' · ');

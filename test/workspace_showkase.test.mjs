@@ -675,7 +675,28 @@ test('Showkase-style workspace features', { skip: SKIP_REASON }, async (t) => {
     assert.equal(res.body.created.contact.name, 'Rahul Sharma');
     assert.equal(res.body.created.contact.phone, '919876543210');
     assert.ok(res.body.created.link.slug);
-    assert.match(res.body.created.linkUrl, /\/c\//);
+    // "Send the link" to a client number makes a new order (client board) that shows in Client boards.
+    assert.match(res.body.created.linkUrl, /\/board\//);
+    assert.equal(res.body.created.link.board, true);
+    const boards = (await call('GET', '/api/showcases', null, owner)).body;
+    const board = (Array.isArray(boards) ? boards : boards.showcases || []).find((b) => b.slug === res.body.created.link.slug);
+    assert.ok(board, 'board is listed');
+    assert.equal(board.phone, '919876543210');
+    assert.equal(board.source, 'whatsapp');
+    assert.ok(board.productIds.length > 0);
+
+    // A catalogue link made for a client mobile is saved on that client (new client added).
+    const cl = await call('POST', '/api/workspace/catalogue-links', { name: 'Pens for Neha', categoryIds: [cat.id], clientName: 'Neha Gupta', clientPhone: '9812345670' }, owner);
+    assert.equal(cl.status, 200, JSON.stringify(cl.body));
+    assert.equal(cl.body.clientPhone, '9812345670');
+    const cust = (await call('GET', `/api/workspace/customers/${cl.body.customer.id}`, null, owner)).body;
+    assert.equal(cust.name, 'Neha Gupta');
+    assert.equal(cust.catalogueLinks.at(-1).slug, cl.body.slug);
+
+    // A gift box made inside a client board belongs to that client.
+    const gb = await call('POST', '/api/workspace/gift-boxes', { name: 'Rahul Diwali kit', showcaseId: board.id }, owner);
+    assert.equal(gb.status, 200, JSON.stringify(gb.body));
+    assert.equal(gb.body.showcaseId, board.id);
     assert.ok(res.body.created.lead.id);
     assert.ok(res.body.created.whatsappMessage.body.includes(res.body.created.link.slug));
 

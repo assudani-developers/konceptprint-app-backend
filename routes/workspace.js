@@ -24,10 +24,11 @@ import fs from 'fs';
 import os from 'os';
 import { UPLOAD_DIR } from './uploads.js';
 import { ocrImageBuffer } from '../lib/catalogueOcr.js';
+import { catIdsOf, inCategory, normCatIds, cleanPriceLists, isUnlimited, PRICE_LISTS } from '../lib/productCats.js';
 
 const ocrUpload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 15 * 1024 * 1024 },
+  limits: { fileSize: 60 * 1024 * 1024 },
 });
 
 const r = Router();
@@ -250,7 +251,7 @@ function logActivity(action, item = '', ref = '', customer = '', by = 'Owner') {
 
 export function buildNewProduct(body, categories = col('categories'), products = col('products')) {
   const name = str(body.name, 160);
-  const categoryId = str(body.categoryId, 80);
+  const categoryId = str(body.categoryId, 80) || (Array.isArray(body.categoryIds) ? str(body.categoryIds[0], 80) : '');
   const category = categories.find((c) => c.id === categoryId && c.active !== false);
   if (!name || !category) return { error: 'Product name and an active category are required.' };
   if (!Array.isArray(body.tiers) || body.tiers.length === 0) return { error: 'Add at least one quantity price tier.' };
@@ -294,6 +295,7 @@ export function buildNewProduct(body, categories = col('categories'), products =
       slug,
       sku,
       categoryId,
+      categoryIds: normCatIds(body.categoryIds, categoryId, categories),
       short: str(body.short, 240),
       description: str(body.description, 3000),
       unitLabel: str(body.unitLabel, 20) || 'pcs',
@@ -309,7 +311,7 @@ export function buildNewProduct(body, categories = col('categories'), products =
       active: body.active !== false,
       featured: body.featured === true,
       corporate: body.corporate === true,
-      trackStock: body.trackStock === true || stock > 0,
+      trackStock: body.unlimitedStock === true ? false : body.trackStock === true || stock > 0,
       gstStock,
       nonGstStock,
       stock,
@@ -351,6 +353,15 @@ export function productExtras(b = {}, { canSeeCosts: managers = true } = {}) {
   if (b.whenOut != null) out.whenOut = ['show', 'hide', 'ready'].includes(b.whenOut) ? b.whenOut : 'show';
   if (b.readyInDays != null) out.readyInDays = Math.max(0, Math.min(365, Math.floor(num(b.readyInDays, 0))));
   if (Array.isArray(b.sampleCodes)) out.sampleCodes = b.sampleCodes.map((x) => str(x, 40)).filter(Boolean).slice(0, 60);
+  // Same product, different prices for wholesale / reseller / corporate buyers.
+  if (b.priceLists != null) out.priceLists = cleanPriceLists(b.priceLists);
+  // "Made by us": no stock limit, it never runs out. Raw material: bought in, used to make products.
+  if (b.unlimitedStock != null) out.unlimitedStock = !!b.unlimitedStock;
+  if (b.kind != null) out.kind = b.kind === 'raw' ? 'raw' : 'product';
+  if (Array.isArray(b.recipe)) {
+    out.recipe = b.recipe.slice(0, 20).map((x) => ({ productId: str(x?.productId, 80), qty: Math.max(0, num(x?.qty, 0)) }))
+      .filter((x) => x.productId && x.qty > 0);
+  }
   if (managers) {
     if (b.supplierId != null) out.supplierId = str(b.supplierId, 60);
     if (b.supplierPrice != null) out.supplierPrice = b.supplierPrice === '' ? null : Math.max(0, num(b.supplierPrice, 0));
@@ -369,10 +380,33 @@ export function workspaceProduct(p, managers) {
     nonGstStock,
     stock: gstStock + nonGstStock,
     tags: p.tags || [], replyCodes: p.replyCodes || [], brandingMethods: p.brandingMethods || [],
+    categoryIds: catIdsOf(p),
+    unlimitedStock: isUnlimited(p),
+    kind: p.kind === 'raw' ? 'raw' : 'product',
+    priceLists: p.priceLists || {},
     publicCatalogue: p.publicCatalogue !== false,
     minQty: [...(p.tiers || [])].sort((a, b) => a.min - b.min)[0]?.min || 1,
-    ...(managers ? { supplierId: supplierId || '', supplierPrice: supplierPrice ?? null, supplierName: sup?.name || '' } : {}),
+    ...(managers ? { supplierId: supplierId || '', supplierPrice: supplierPrice ?? null, supplierName: sup?.name || '', supplierPhone: sup?.phone || '', boughtFrom: boughtFrom(p) } : {}),
   };
+}
+// Every supplier this product came from: the main one, purchase orders and stock-in entries.
+function boughtFrom(p) {
+  const seen = new Map();
+  const add = (name, via, at, extra = {}) => {
+    const n = String(name || '').trim();
+    if (!n) return;
+    const k = n.toLowerCase();
+    const cur = seen.get(k);
+    if (!cur) seen.set(k, { name: n, via, lastAt: at || '', times: 1, ...extra });
+    else { cur.times += 1; if (String(at || '') > String(cur.lastAt || '')) { cur.lastAt = at; Object.assign(cur, extra); } }
+  };
+  if (p.supplierId) { const s = findById('suppliers', p.supplierId); if (s) add(s.name, 'main', '', { supplierId: s.id, price: p.supplierPrice ?? null }); }
+  for (const po of col('purchaseOrders')) {
+    const line = (po.lines || po.items || []).find((l) => l.productId === p.id);
+    if (line) add(po.supplierName || findById('suppliers', po.supplierId)?.name, 'purchase order', po.poDate || po.createdAt, { supplierId: po.supplierId || '', price: line.rate ?? line.unitPrice ?? line.price ?? null, ref: po.number || '' });
+  }
+  for (const m of col('stockMoves')) if (m.productId === p.id && m.type === 'in' && m.customer) add(m.customer, 'stock in', m.at, { price: m.unitCost ?? null, ref: m.ref || '' });
+  return [...seen.values()].slice(0, 12);
 }
 export { BRANDING_DEFAULT };
 
@@ -449,7 +483,7 @@ function categoriesWithCounts() {
   const products = col('products');
   return col('categories').map((c) => ({
     ...c,
-    itemCount: products.filter((p) => p.categoryId === c.id).length,
+    itemCount: products.filter((p) => inCategory(p, c.id)).length,
   }));
 }
 
@@ -474,7 +508,8 @@ r.get('/', optionalUser, (req, res) => {
     payments: col('payments').map(invoiceOut),
     dispatches: col('dispatches').map(dispatchOut),
     samples: col('samples').map(sampleOut),
-    suppliers: managers ? col('suppliers') : [],
+    suppliers: managers ? col('suppliers').map(supplierOut) : [],
+    priceLists: PRICE_LISTS,
     purchaseOrders: managers ? col('purchaseOrders').map(poOut) : [],
     jobWork: managers ? col('jobWork').map(jobOut) : [],
     catalogueLinks: col('catalogueLinks'),
@@ -1469,18 +1504,36 @@ r.get('/categories', (_req, res) => res.json(categoriesWithCounts()));
 r.post('/categories', (req, res) => {
   const name = str(req.body.name, 100);
   if (!name) return res.status(400).json({ error: 'Category name is required' });
-  const slug = str(req.body.slug || slugify(name), 100);
-  if (col('categories').some((c) => c.slug === slug)) return res.status(409).json({ error: 'Category already exists' });
+  const cats = col('categories');
+  const sameName = cats.find((c) => String(c.name || '').trim().toLowerCase() === name.toLowerCase());
+  if (sameName) {
+    // A hidden (switched off) category with this name comes back instead of failing.
+    if (sameName.active === false) {
+      const back = update('categories', sameName.id, { active: true });
+      logActivity('Category turned back on', back.name, back.slug, '', staffName(req));
+      return res.json({ ...back, itemCount: col('products').filter((p) => inCategory(p, back.id)).length, revived: true });
+    }
+    return res.status(409).json({ error: `"${sameName.name}" is already a category.` });
+  }
+  // Same web address but a different name (e.g. "Pens" and "Pen's"): give it its own address.
+  const base = str(req.body.slug || slugify(name), 100) || `cat-${Date.now().toString(36)}`;
+  let slug = base;
+  for (let i = 2; cats.some((c) => c.slug === slug); i++) slug = `${base}-${i}`;
   const row = insert('categories', {
     name,
     slug,
     blurb: str(req.body.blurb, 200),
     image: str(req.body.image, 300),
     active: true,
-    order: col('categories').length,
+    order: cats.length,
   });
-  logActivity('Category created', name, slug);
-  res.json({ ...row, itemCount: 0 });
+  const productIds = Array.isArray(req.body.productIds) ? req.body.productIds.map((x) => str(x, 80)) : [];
+  for (const pid of productIds) {
+    const p = findById('products', pid);
+    if (p) update('products', p.id, { categoryIds: normCatIds([...catIdsOf(p), row.id], p.categoryId || row.id, col('categories')), ...(p.categoryId ? {} : { categoryId: row.id }) });
+  }
+  logActivity('Category created', name, slug, '', staffName(req));
+  res.json({ ...row, itemCount: productIds.length });
 });
 r.patch('/categories/:id', (req, res) => {
   const cur = findById('categories', req.params.id);
@@ -1489,7 +1542,7 @@ r.patch('/categories/:id', (req, res) => {
   if (req.body.name != null) {
     patch.name = str(req.body.name, 100);
     if (!patch.name) return res.status(400).json({ error: 'Category name is required' });
-    if (col('categories').some((c) => c.id !== cur.id && c.name.toLowerCase() === patch.name.toLowerCase())) return res.status(409).json({ error: 'Another category has this name' });
+    if (col('categories').some((c) => c.id !== cur.id && String(c.name || '').toLowerCase() === patch.name.toLowerCase())) return res.status(409).json({ error: 'Another category has this name' });
   }
   if (req.body.blurb != null) patch.blurb = str(req.body.blurb, 200);
   if (req.body.image != null) patch.image = str(req.body.image, 300);
@@ -1497,12 +1550,54 @@ r.patch('/categories/:id', (req, res) => {
   if (req.body.order != null) patch.order = Math.max(0, Math.floor(num(req.body.order, cur.order || 0)));
   const updated = update('categories', cur.id, patch);
   logActivity('Category updated', updated.name, updated.slug, '', staffName(req));
-  res.json({ ...updated, itemCount: col('products').filter((p) => p.categoryId === cur.id).length });
+  res.json({ ...updated, itemCount: col('products').filter((p) => inCategory(p, cur.id)).length });
+});
+// Put products in this category or take them out. A product can be in many categories;
+// one taken out of its main category moves to its next one (it is never left with none).
+r.post('/categories/:id/products', (req, res) => {
+  const cat = findById('categories', req.params.id);
+  if (!cat) return res.status(404).json({ error: 'Category not found' });
+  const ids = (v) => (Array.isArray(v) ? v.map((x) => str(x, 80)).filter(Boolean) : []);
+  const add = ids(req.body.add);
+  const drop = ids(req.body.remove);
+  const cats = col('categories');
+  const problems = [];
+  let added = 0; let removed = 0;
+  for (const pid of add) {
+    const p = findById('products', pid);
+    if (!p || inCategory(p, cat.id)) continue;
+    const next = normCatIds([...catIdsOf(p), cat.id], p.categoryId || cat.id, cats);
+    update('products', p.id, { categoryIds: next, categoryId: p.categoryId || cat.id });
+    added++;
+  }
+  for (const pid of drop) {
+    const p = findById('products', pid);
+    if (!p || !inCategory(p, cat.id)) continue;
+    const rest = catIdsOf(p).filter((x) => x !== cat.id);
+    if (!rest.length) { problems.push(`${p.name} is only in this category — add it to another one first.`); continue; }
+    update('products', p.id, { categoryIds: rest, categoryId: rest[0] });
+    removed++;
+  }
+  if (added || removed) logActivity('Category products changed', cat.name, `${added} added, ${removed} removed`, '', staffName(req));
+  res.json({ ok: true, added, removed, problems, itemCount: col('products').filter((p) => inCategory(p, cat.id)).length });
 });
 r.delete('/categories/:id', (req, res) => {
-  const inUse = col('products').filter((p) => p.categoryId === req.params.id).length;
-  if (inUse && req.query.force !== '1') return res.status(409).json({ error: `${inUse} products are in this category. Move them first.` });
-  res.json({ ok: remove('categories', req.params.id) });
+  const cat = findById('categories', req.params.id);
+  if (!cat) return res.status(404).json({ error: 'Category not found' });
+  const inside = col('products').filter((p) => inCategory(p, cat.id));
+  const onlyHere = inside.filter((p) => catIdsOf(p).length === 1);
+  const moveTo = str(req.query.moveTo, 80);
+  const target = moveTo ? findById('categories', moveTo) : null;
+  if (onlyHere.length && !target && req.query.force !== '1') {
+    return res.status(409).json({ error: `${onlyHere.length} product${onlyHere.length === 1 ? ' is' : 's are'} only in this category. Pick a category to move ${onlyHere.length === 1 ? 'it' : 'them'} to.`, onlyHere: onlyHere.length });
+  }
+  for (const p of inside) {
+    let rest = catIdsOf(p).filter((x) => x !== cat.id);
+    if (!rest.length && target) rest = [target.id];
+    update('products', p.id, { categoryIds: rest, categoryId: rest[0] || '' });
+  }
+  logActivity('Category deleted', cat.name, `${inside.length} products updated`, '', staffName(req));
+  res.json({ ok: remove('categories', cat.id), moved: onlyHere.length });
 });
 
 // ---- Products ----
@@ -1717,6 +1812,10 @@ r.post('/products/ocr-parse', (req, res, next) => {
         rawText: result.rawText,
         items: result.items,
         count: result.items.length,
+        pages: result.pages || 0,
+        title: result.title || '',
+        suggestedCategory: result.suggestedCategory || '',
+        suggestedCategoryId: result.suggestedCategoryId || '',
       });
     } catch (err) {
       next(err);
@@ -1741,6 +1840,11 @@ r.post('/gift-boxes', (req, res) => {
     slots: Array.isArray(req.body.slots) ? req.body.slots : [],
     budgetPerBox: Math.max(0, num(req.body.budgetPerBox, 0)),
     maxItems: Math.max(0, Math.floor(num(req.body.maxItems, 0))),
+    // Made from inside a client board: belongs to that client.
+    ...(() => {
+      const sc = req.body.showcaseId ? findById('showcases', str(req.body.showcaseId, 80)) : null;
+      return sc ? { showcaseId: sc.id, clientName: sc.company || sc.clientName || '', customerId: sc.customerId || '' } : {};
+    })(),
   });
   logActivity('Gift box created', name, `MOQ ${row.minQty}`);
   res.json(row);
@@ -1755,11 +1859,44 @@ r.patch('/gift-boxes/:id', (req, res) => {
     ...(req.body.minQty != null ? { minQty: Math.max(1, Math.floor(num(req.body.minQty, 1))) } : {}),
     ...(req.body.basePackaging != null ? { basePackaging: Math.max(0, num(req.body.basePackaging, 0)) } : {}),
     ...(req.body.description != null ? { description: str(req.body.description, 500) } : {}),
+    ...(req.body.tag != null ? { tag: str(req.body.tag, 40) } : {}),
+    ...(Array.isArray(req.body.photos) ? { photos: req.body.photos.slice(0, 12) } : {}),
+    ...(req.body.packagingProductId != null ? { packagingProductId: str(req.body.packagingProductId, 80) } : {}),
   });
   if (!updated) return res.status(404).json({ error: 'Gift box not found' });
   res.json(updated);
 });
 r.delete('/gift-boxes/:id', (req, res) => res.json({ ok: remove('giftBoxes', req.params.id) }));
+// Send a gift box to one client: a personal link that already knows who they are, so the
+// client only picks items and quantity (no name / phone form). The box can carry a name
+// just for this client, e.g. "Diwali kit for Infosys".
+r.post('/gift-boxes/:id/invite', (req, res) => {
+  const box = findById('giftBoxes', req.params.id);
+  if (!box) return res.status(404).json({ error: 'Gift box not found' });
+  const b = req.body || {};
+  const cust = b.customerId ? findById('customers', str(b.customerId, 60)) : null;
+  const lead = !cust && b.leadId ? findById('leads', str(b.leadId, 60)) : null;
+  const name = str(b.clientName, 120) || cust?.name || lead?.contactName || lead?.name || '';
+  const phone = str(b.phone, 30) || cust?.mobile || lead?.phone || lead?.mobile || '';
+  const company = str(b.company, 140) || cust?.company || lead?.company || '';
+  if (!name && !company) return res.status(400).json({ error: 'Pick the client or type their name.' });
+  const token = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+  const inv = insert('giftInvites', {
+    token, boxId: box.id, boxName: box.name, title: str(b.title, 140), clientName: name, company, phone,
+    email: str(b.email, 120) || cust?.email || lead?.email || '', customerId: cust?.id || '', leadId: lead?.id || '',
+    qty: Math.max(0, Math.floor(num(b.qty, 0))), by: staffName(req), opened: 0,
+  });
+  const s = getSettings();
+  const base = String(s.publicWebUrl || '').trim().replace(/\/+$/, '') || `${String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0]}://${req.get('host')}`;
+  const url = `${base}/gift/${box.id}?i=${token}`;
+  const shown = inv.title || box.name;
+  const message = [`Hi ${name || company},`, `Build your *${shown}* here — pick an item for each part and the price updates as you go:`, url, `— ${s.workspaceName || s.storeName || ''}`].join('\n');
+  const digits = String(phone).replace(/\D/g, '');
+  const wa = digits.length >= 10 ? `https://wa.me/${digits.length === 10 ? `91${digits}` : digits}?text=${encodeURIComponent(message)}` : `https://wa.me/?text=${encodeURIComponent(message)}`;
+  logActivity('Gift box link sent', shown, inv.token, company || name, staffName(req));
+  res.json({ ok: true, invite: inv, url, message, whatsappUrl: wa });
+});
+r.get('/gift-boxes/:id/invites', (req, res) => res.json(col('giftInvites').filter((x) => x.boxId === req.params.id)));
 // Boxes clients built themselves from the public /gift/:id link (each also became a lead).
 r.get('/gift-builds', (_req, res) => res.json([...col('giftBuilds')].sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))));
 r.patch('/gift-builds/:id', (req, res) => {
@@ -1871,7 +2008,7 @@ r.post('/photo-search/image', optionalUser, (req, res) => {
 });
 
 // ---- Suppliers ----
-r.get('/suppliers', requireManager, (_req, res) => res.json(col('suppliers')));
+r.get('/suppliers', requireManager, (_req, res) => res.json(col('suppliers').map(supplierOut)));
 r.post('/suppliers', requireManager, (req, res) => {
   const name = str(req.body.name, 140);
   if (!name) return res.status(400).json({ error: 'Supplier name is required' });
@@ -1889,9 +2026,50 @@ r.post('/suppliers', requireManager, (req, res) => {
     categories: Array.isArray(req.body.categories) ? req.body.categories : [],
     marginPct: num(req.body.marginPct, 25),
   });
-  logActivity('Supplier added', name, row.city);
-  res.json(row);
+  logActivity('Supplier added', name, row.city, '', staffName(req));
+  res.json(supplierOut(row));
 });
+r.patch('/suppliers/:id', requireManager, (req, res) => {
+  const cur = findById('suppliers', req.params.id);
+  if (!cur) return res.status(404).json({ error: 'Supplier not found' });
+  const b = req.body || {};
+  const patch = {};
+  if (b.name != null) { patch.name = str(b.name, 140); if (!patch.name) return res.status(400).json({ error: 'Supplier name is required' }); }
+  for (const [k, n] of [['contactPerson', 100], ['phone', 30], ['supplies', 240], ['city', 80], ['email', 120], ['address', 300], ['notes', 400]]) if (b[k] != null) patch[k] = str(b[k], n);
+  if (b.gstin != null) patch.gstin = str(b.gstin, 20).toUpperCase();
+  if (b.leadDays != null) patch.leadDays = Math.max(0, num(b.leadDays, 4));
+  if (b.marginPct != null) patch.marginPct = num(b.marginPct, 25);
+  if (b.active != null) patch.active = !!b.active;
+  const row = update('suppliers', cur.id, patch);
+  // Products linked to this supplier: set or clear the link in one go.
+  if (Array.isArray(b.productIds)) {
+    const want = new Set(b.productIds.map((x) => str(x, 80)));
+    for (const prod of col('products')) {
+      if (want.has(prod.id) && prod.supplierId !== cur.id) update('products', prod.id, { supplierId: cur.id });
+      else if (!want.has(prod.id) && prod.supplierId === cur.id) update('products', prod.id, { supplierId: '' });
+    }
+  }
+  logActivity('Supplier updated', row.name, '', '', staffName(req));
+  res.json(supplierOut(row));
+});
+r.delete('/suppliers/:id', requireManager, (req, res) => {
+  const cur = findById('suppliers', req.params.id);
+  if (!cur) return res.status(404).json({ error: 'Supplier not found' });
+  let unlinked = 0;
+  for (const prod of col('products')) if (prod.supplierId === cur.id) { update('products', prod.id, { supplierId: '' }); unlinked++; }
+  remove('suppliers', cur.id);
+  logActivity('Supplier deleted', cur.name, `${unlinked} products unlinked`, '', staffName(req));
+  res.json({ ok: true, unlinked });
+});
+// A supplier with the products bought from them (main supplier, purchase orders, stock-in).
+function supplierOut(sup) {
+  const name = String(sup.name || '').trim().toLowerCase();
+  const ids = new Set(col('products').filter((p) => p.supplierId === sup.id).map((p) => p.id));
+  for (const po of col('purchaseOrders')) if (po.supplierId === sup.id || String(po.supplierName || '').trim().toLowerCase() === name) for (const it of po.items || []) if (it.productId) ids.add(it.productId);
+  for (const m of col('stockMoves')) if (m.productId && m.type === 'in' && String(m.customer || '').trim().toLowerCase() === name) ids.add(m.productId);
+  const products = [...ids].map((id) => findById('products', id)).filter(Boolean).map((p) => ({ id: p.id, name: p.name, sku: p.sku || '', main: p.supplierId === sup.id, price: p.supplierId === sup.id ? (p.supplierPrice ?? null) : null }));
+  return { ...sup, products, productCount: products.length };
+}
 
 // ---- Purchase Orders ----
 r.get('/purchase-orders', requireManager, (_req, res) => res.json(col('purchaseOrders').map(poOut)));
@@ -2327,7 +2505,7 @@ r.get('/products', (req, res) => {
   if (q) list = list.filter((p) => `${p.name} ${p.sku} ${p.model || ''} ${(p.tags || []).join(' ')} ${(p.replyCodes || []).join(' ')}`.toLowerCase().includes(q));
   if (req.query.status === 'active') list = list.filter((p) => p.active !== false);
   if (req.query.status === 'inactive') list = list.filter((p) => p.active === false);
-  if (req.query.categoryId) list = list.filter((p) => p.categoryId === req.query.categoryId);
+  if (req.query.categoryId) list = list.filter((p) => inCategory(p, req.query.categoryId));
   const price = (p) => num([...(p.tiers || [])].sort((a, b) => a.min - b.min)[0]?.price, 0);
   const sorters = {
     newest: (a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0),
@@ -2357,7 +2535,17 @@ r.patch('/products/:id', (req, res) => {
     if (!col('categories').some((c) => c.id === b.categoryId)) return res.status(400).json({ error: 'Pick a valid category.' });
     patch.categoryId = b.categoryId;
   }
+  if (Array.isArray(b.categoryIds)) {
+    const main = patch.categoryId || str(b.categoryIds[0], 80) || p.categoryId;
+    const ids = normCatIds(b.categoryIds, main, col('categories'));
+    if (!ids.length) return res.status(400).json({ error: 'Keep the product in at least one category.' });
+    patch.categoryIds = ids;
+    patch.categoryId = ids[0];
+  } else if (patch.categoryId) {
+    patch.categoryIds = normCatIds(catIdsOf(p).filter((x) => x !== p.categoryId), patch.categoryId, col('categories'));
+  }
   for (const k of ['active', 'featured', 'trackStock']) if (b[k] != null) patch[k] = !!b[k];
+  if (patch.unlimitedStock === true) patch.trackStock = false;
   if (b.lowStock != null) patch.lowStock = Math.max(0, Math.floor(num(b.lowStock, 0)));
   if (Array.isArray(b.images)) patch.images = b.images.filter((x) => typeof x === 'string' && x.trim()).slice(0, 12).map((x) => str(x, 500));
   if (Array.isArray(b.tiers) && b.tiers.length) {
@@ -2428,6 +2616,7 @@ function linkFields(b) {
   if (b.priceMode != null) out.priceMode = ['list', 'markup', 'discount'].includes(b.priceMode) ? b.priceMode : 'list';
   if (b.pricePct != null) out.pricePct = Math.max(0, Math.min(out.priceMode === 'discount' || b.priceMode === 'discount' ? 90 : 300, num(b.pricePct, 0)));
   for (const k of ['minPrice', 'maxPrice']) if (b[k] != null) out[k] = Math.max(0, num(b[k], 0));
+  if (b.priceList != null) out.priceList = PRICE_LISTS.some((x) => x.id === b.priceList) ? b.priceList : '';
   return out;
 }
 r.get('/catalogue-links', (_req, res) => res.json(col('catalogueLinks').map(linkOut)));
@@ -2437,9 +2626,30 @@ r.post('/catalogue-links', (req, res) => {
   if (f.maxPrice && f.minPrice > f.maxPrice) return res.status(400).json({ error: 'The lowest price is above the highest price.' });
   const base = slugify(f.name) || 'catalogue';
   const slug = col('catalogueLinks').some((l) => l.slug === base) ? `${base}-${Date.now().toString(36).slice(-4)}` : base;
-  const row = insert('catalogueLinks', { categoryIds: [], tags: [], productIds: [], intro: '', showPrices: true, active: true, views: 0, enquiries: 0, ...f, slug });
-  logActivity('Catalogue link created', row.name, row.slug, '', staffName(req));
-  res.json(linkOut(row));
+  // Made for one client: find them by mobile (or add them) and keep the link on their record.
+  const b = req.body || {};
+  const phone10 = last10(str(b.clientPhone, 30));
+  let customer = null;
+  if (phone10.length === 10) {
+    customer = col('customers').find((c) => last10(c.mobile || '') === phone10) || null;
+    if (!customer) {
+      const nm = str(b.clientName, 120) || `+91 ${phone10}`;
+      customer = insert('customers', {
+        name: nm, company: str(b.clientCompany, 140), mobile: phone10, email: '', gstin: '', address: '', notes: '',
+        source: 'team', createdBy: req.staff?.id || '', ...(f.priceList ? { priceList: f.priceList } : {}),
+      });
+    }
+  }
+  const row = insert('catalogueLinks', {
+    categoryIds: [], tags: [], productIds: [], intro: '', showPrices: true, active: true, views: 0, enquiries: 0, ...f, slug,
+    ...(customer ? { customerId: customer.id, clientName: str(b.clientName, 120) || customer.name, clientPhone: phone10 } : {}),
+  });
+  if (customer) {
+    const sent = { linkId: row.id, slug: row.slug, name: row.name, at: new Date().toISOString(), by: staffName(req) };
+    update('customers', customer.id, { catalogueLinks: [...(customer.catalogueLinks || []), sent].slice(-50) });
+  }
+  logActivity('Catalogue link created', row.name, customer ? `${row.slug} · for ${customer.name}` : row.slug, '', staffName(req));
+  res.json({ ...linkOut(row), ...(customer ? { customer: { id: customer.id, name: customer.name, mobile: customer.mobile } } : {}) });
 });
 // One link for every category that has products and no link of its own yet.
 r.post('/catalogue-links/per-category', (req, res) => {
@@ -2511,19 +2721,39 @@ function jobOut(j) {
   if (!['closed', 'cancelled'].includes(status)) status = sent > 0 && out === 0 ? 'back' : 'open';
   const due = j.expectedBack ? new Date(j.expectedBack) : null;
   const lateDays = status === 'open' && due && due.getTime() < Date.now() - dayMs ? Math.floor((Date.now() - due.getTime()) / dayMs) : 0;
-  const value = lines.reduce((a, l) => a + num(l.qty, 0) * num(l.value, 0), 0);
-  return { ...j, lines, status, qtySent: sent, qtyBack: back, qtyRejected: rejected, qtyOut: out, lateDays, value: round2(value) };
+  const value = lines.reduce((a, l) => a + lineCharge(l), 0);
+  return { ...j, lines: lines.map((l) => ({ ...l, ...lineArea(l), amount: round2(lineCharge(l)) })), status, qtySent: sent, qtyBack: back, qtyRejected: rejected, qtyOut: out, lateDays, value: round2(value) };
+}
+// Job work can be charged per piece or by area: per sq ft, sq metre or sq inch.
+// Size is entered as length × width in inch, ft, cm, mm or m; area per piece is worked out from it.
+const RATE_BASIS = ['piece', 'sqft', 'sqm', 'sqin'];
+const SIZE_UNITS = { in: 0.0254, ft: 0.3048, cm: 0.01, mm: 0.001, m: 1 };
+const AREA_IN_SQM = { sqm: 1, sqft: 0.09290304, sqin: 0.00064516 };
+export function lineArea(l) {
+  const basis = RATE_BASIS.includes(l.rateBasis) ? l.rateBasis : 'piece';
+  if (basis === 'piece') return { rateBasis: 'piece', areaEach: 0, areaTotal: 0 };
+  const f = SIZE_UNITS[l.sizeUnit] || SIZE_UNITS.in;
+  const sqm = Math.max(0, num(l.length, 0)) * f * Math.max(0, num(l.width, 0)) * f;
+  const each = Math.round((sqm / AREA_IN_SQM[basis]) * 10000) / 10000;
+  return { rateBasis: basis, areaEach: each, areaTotal: Math.round(each * Math.max(0, num(l.qty, 0)) * 100) / 100 };
+}
+export function lineCharge(l) {
+  const a = lineArea(l);
+  return a.rateBasis === 'piece' ? num(l.qty, 0) * num(l.value, 0) : a.areaTotal * num(l.value, 0);
 }
 function jobLines(raw, old = []) {
   const lines = (Array.isArray(raw) ? raw : []).slice(0, 40).map((l, i) => ({
     productId: str(l.productId, 60), name: str(l.name, 160), spec: str(l.spec, 160), step: str(l.step, 40),
     qty: Math.max(0, Math.floor(num(l.qty, 0))), unit: str(l.unit || 'pcs', 20), value: Math.max(0, num(l.value, 0)), hsn: str(l.hsn, 12),
+    rateBasis: RATE_BASIS.includes(l.rateBasis) ? l.rateBasis : 'piece',
+    length: Math.max(0, num(l.length, 0)), width: Math.max(0, num(l.width, 0)), sizeUnit: SIZE_UNITS[l.sizeUnit] ? l.sizeUnit : 'in',
     back: num(old[i]?.back, 0), rejected: num(old[i]?.rejected, 0),
   }));
   for (const [i, l] of lines.entries()) {
     if (!l.name) return { error: `Line ${i + 1} needs a name` };
     if (!(l.qty > 0)) return { error: `Enter how many for ${l.name}` };
     if (l.qty < l.back + l.rejected) return { error: `${l.name}: ${l.back + l.rejected} are back already` };
+    if (l.rateBasis !== 'piece' && !(l.length > 0 && l.width > 0)) return { error: `${l.name}: enter length and width to charge by area` };
   }
   if (!lines.length) return { error: 'Add at least one item' };
   return { lines };
@@ -2598,6 +2828,50 @@ r.delete('/job-work/:id/return/:rid', requireManager, (req, res) => {
   res.json(jobOut(update('jobWork', j.id, { lines, returns: j.returns.filter((x) => x.id !== ret.id), ...(j.status === 'back' ? { status: 'open' } : {}) })));
 });
 
+// ---- Make products from raw material ----
+// Uses up raw material (never more than is in stock) and adds the finished pieces to stock.
+// A "made by us" (unlimited) product only uses up the raw material; its own stock has no limit.
+r.post('/production-runs', (req, res) => {
+  const out = findById('products', str(req.body.productId, 80));
+  if (!out) return res.status(404).json({ error: 'Pick the product you made.' });
+  const qty = Math.floor(num(req.body.qty, 0));
+  if (!(qty > 0)) return res.status(400).json({ error: 'Enter how many you made (1 or more).' });
+  const raw = Array.isArray(req.body.inputs) && req.body.inputs.length ? req.body.inputs : (out.recipe || []).map((x) => ({ productId: x.productId, qty: num(x.qty, 0) * qty }));
+  const inputs = [];
+  for (const x of raw) {
+    const p = findById('products', str(x?.productId, 80));
+    const use = Math.ceil(num(x?.qty, 0));
+    if (!p || !(use > 0)) continue;
+    if (p.id === out.id) return res.status(400).json({ error: 'A product cannot use itself as raw material.' });
+    if (!isUnlimited(p)) {
+      const have = Math.max(0, Math.floor(num(p.stock, 0)));
+      if (use > have) return res.status(409).json({ error: `Only ${have} ${p.unitLabel || 'pcs'} of ${p.name} in stock — need ${use}.` });
+    }
+    inputs.push({ p, use });
+  }
+  const at = new Date().toISOString();
+  const by = staffName(req);
+  const ref = code('MK');
+  for (const { p, use } of inputs) {
+    if (isUnlimited(p)) continue;
+    const g = p.gstStock != null ? Math.max(0, Math.floor(num(p.gstStock, 0))) : Math.max(0, Math.floor(num(p.stock, 0)));
+    const ng = Math.max(0, Math.floor(num(p.nonGstStock, 0)));
+    const fromG = Math.min(g, use);
+    const nextG = g - fromG; const nextNg = Math.max(0, ng - (use - fromG));
+    update('products', p.id, { gstStock: nextG, nonGstStock: nextNg, stock: nextG + nextNg, trackStock: true });
+    insert('stockMoves', { item: p.name, productId: p.id, type: 'out', delta: -use, qty: use, gstBalance: nextG, nonGstBalance: nextNg, balance: nextG + nextNg, reason: `Used to make ${qty} × ${out.name}`, ref, by, at });
+  }
+  if (!isUnlimited(out)) {
+    const g = (out.gstStock != null ? Math.max(0, Math.floor(num(out.gstStock, 0))) : Math.max(0, Math.floor(num(out.stock, 0)))) + qty;
+    const ng = Math.max(0, Math.floor(num(out.nonGstStock, 0)));
+    update('products', out.id, { gstStock: g, nonGstStock: ng, stock: g + ng, trackStock: true });
+    insert('stockMoves', { item: out.name, productId: out.id, type: 'in', delta: qty, qty, gstBalance: g, nonGstBalance: ng, balance: g + ng, reason: 'Made in-house', ref, by, at });
+  }
+  if (req.body.saveRecipe && inputs.length) update('products', out.id, { recipe: inputs.map(({ p, use }) => ({ productId: p.id, qty: round2(use / qty) })) });
+  logActivity('Made in-house', `${qty} × ${out.name}`, inputs.map(({ p, use }) => `${use} ${p.name}`).join(', '), '', by);
+  res.status(201).json({ ok: true, ref, made: qty, used: inputs.map(({ p, use }) => ({ productId: p.id, name: p.name, qty: use })) });
+});
+
 // ---- Stock overview (Showkase admin/stock): in stock, still to send on confirmed orders, available, value ----
 r.get('/stock', (req, res) => {
   const s = getSettings();
@@ -2615,19 +2889,28 @@ r.get('/stock', (req, res) => {
   const lastMove = {};
   for (const m of col('stockMoves')) if (m.productId && String(m.at || '') > String(lastMove[m.productId] || '')) lastMove[m.productId] = m.at;
   const cats = Object.fromEntries(col('categories').map((c) => [c.id, c.name]));
-  const rows = col('products').filter((p) => p.active !== false).map((p) => {
-    const stock = Math.floor(num(p.stock, 0));
+  const showOff = req.query.all === '1';
+  const rows = col('products').filter((p) => showOff || p.active !== false).map((p) => {
+    // Stock is never below zero. Free = in stock minus what orders still need, never below zero;
+    // anything orders need beyond that is "short" (to make or buy).
+    const stock = Math.max(0, Math.floor(num(p.stock, 0)));
     const onOrders = num(booked[p.id], 0);
-    const available = deductOnConfirm ? stock : stock - onOrders;
+    const unlimited = isUnlimited(p);
+    const available = unlimited ? null : deductOnConfirm ? stock : Math.max(0, stock - onOrders);
+    const short = unlimited || deductOnConfirm ? 0 : Math.max(0, onOrders - stock);
     const alertAt = Math.floor(num(p.lowStock, 0));
     const price = num(p.tiers?.[0]?.price ?? p.price, 0);
-    const level = available <= 0 ? 'out' : alertAt > 0 && available <= alertAt ? 'low' : 'ok';
-    return { id: p.id, name: p.name, sku: p.sku || '', category: cats[p.categoryId] || p.category || 'Uncategorised', stock, onOrders, available, alertAt, price, value: round2(Math.max(0, stock) * price), level, lastAt: lastMove[p.id] || '' };
+    const level = unlimited ? 'unlimited' : available <= 0 ? 'out' : alertAt > 0 && available <= alertAt ? 'low' : 'ok';
+    return {
+      id: p.id, name: p.name, sku: p.sku || '', category: catIdsOf(p).map((id) => cats[id]).filter(Boolean).join(', ') || p.category || 'Uncategorised',
+      stock, onOrders, available, short, unlimited, kind: p.kind === 'raw' ? 'raw' : 'product', active: p.active !== false,
+      recipe: p.recipe || [], alertAt, price, value: unlimited ? 0 : round2(stock * price), level, lastAt: lastMove[p.id] || '',
+    };
   });
   const sum = (f) => rows.reduce((a, x) => a + f(x), 0);
   res.json({
     deductOnConfirm,
-    totals: { products: rows.filter((x) => x.stock > 0).length, of: rows.length, units: sum((x) => Math.max(0, x.stock)), value: round2(sum((x) => x.value)), low: rows.filter((x) => x.level === 'low').length, out: rows.filter((x) => x.level === 'out').length, toSend: sum((x) => x.onOrders), bookedProducts: rows.filter((x) => x.onOrders > 0).length },
+    totals: { products: rows.filter((x) => x.stock > 0).length, of: rows.length, units: sum((x) => Math.max(0, x.stock)), value: round2(sum((x) => x.value)), low: rows.filter((x) => x.level === 'low').length, out: rows.filter((x) => x.level === 'out').length, toSend: sum((x) => x.onOrders), bookedProducts: rows.filter((x) => x.onOrders > 0).length, short: sum((x) => x.short), unlimited: rows.filter((x) => x.unlimited).length, raw: rows.filter((x) => x.kind === 'raw').length },
     rows,
     moves: [...col('stockMoves')].sort((a, b) => String(b.at || '').localeCompare(String(a.at || ''))).slice(0, 200),
   });

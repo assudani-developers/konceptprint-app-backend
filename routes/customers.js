@@ -180,6 +180,8 @@ function customerFields(b) {
     if (b[k] != null) out[k] = str(b[k], n);
   }
   if (b.gstin != null) out.gstin = str(b.gstin, 20).toUpperCase();
+  // Which price list this customer buys at: wholesale, reseller, corporate or normal ('').
+  if (b.priceList != null) out.priceList = ['wholesale', 'reseller', 'corporate'].includes(b.priceList) ? b.priceList : '';
   if (out.email) out.email = out.email.toLowerCase();
   return out;
 }
@@ -302,7 +304,36 @@ function billingOut(sc) {
     placeOfSupply: stateCode(sc.clientGstin) || stateCode(getSettings().gstin) || '',
     states: GST_STATES,
     clientPo: sc.poNumber || '',
+    // The quote's lines, so a new invoice can be edited before it is made.
+    lines: h.shortlist.map((l) => {
+      const p = findById('products', l.productId) || {};
+      return { productId: l.productId, name: l.productName, hsn: l.hsn || p.hsn || '', qty: l.qty, unitPrice: l.unit, gstRate: l.gstRate ?? p.gstRate ?? null, unitLabel: l.unitLabel || 'pcs' };
+    }),
+    discount: num(h.quoteSummary.discount),
+    charges: num(h.quoteSummary.charges),
+    chargesLabel: sc.chargesLabel || 'Delivery',
   };
+}
+
+// Lines edited in the "new invoice" box: change name / qty / rate / GST / HSN, drop a line or add one.
+function editedInvoiceItems(raw, fallback) {
+  if (!Array.isArray(raw) || !raw.length) return fallback;
+  const out = [];
+  for (const x of raw.slice(0, 80)) {
+    if (!x || x.include === false) continue;
+    const name = str(x.name, 200);
+    const qty = num(x.qty, 0);
+    const unitPrice = r2(num(x.unitPrice, 0));
+    if (!name || !(qty > 0) || unitPrice < 0) continue;
+    const g = x.gstRate === '' || x.gstRate == null ? null : num(x.gstRate, NaN);
+    const p = x.productId ? findById('products', str(x.productId, 60)) || {} : {};
+    out.push({
+      productId: str(x.productId, 60), name, model: p.model || p.sku || '', hsn: str(x.hsn, 12),
+      qty, unitPrice, total: r2(qty * unitPrice), gstRate: Number.isFinite(g) && g >= 0 && g <= 40 ? g : null,
+      brandingNote: str(x.brandingNote, 300),
+    });
+  }
+  return out.length ? out : fallback;
 }
 
 r.get('/order/:id/billing', (req, res) => {
@@ -350,16 +381,18 @@ r.post('/order/:id/invoices', async (req, res, next) => {
     const pos = str(req.body.placeOfSupply, 2) || stateCode(sc.clientGstin) || stateCode(s.gstin) || '';
     const split = s.cgstSgst !== false;
     const mode = !split ? 'single' : invoiceTaxMode(s.gstin, pos, indian);
-    const items = h.shortlist.map((l) => {
+    const quoteItems = h.shortlist.map((l) => {
       const p = findById('products', l.productId) || {};
       return {
-        productId: l.productId, name: l.productName, model: p.model || p.sku || '', hsn: p.hsn || '', qty: l.qty,
-        unitPrice: l.unit, total: l.total, gstRate: p.gstRate ?? null, brandingNote: l.brandingNote || '',
+        productId: l.productId, name: l.productName, model: p.model || p.sku || '', hsn: l.hsn || p.hsn || '', qty: l.qty,
+        unitPrice: l.unit, total: l.total, gstRate: l.gstRate ?? p.gstRate ?? null, brandingNote: l.brandingNote || '',
       };
     });
+    const items = editedInvoiceItems(req.body.items, quoteItems);
     const subtotal = r2(items.reduce((a, x) => a + x.total, 0));
+    const pick = (k, d) => (req.body[k] === '' || req.body[k] == null ? d : Math.max(0, num(req.body[k], d)));
     const totals = quoteTotals(items.map((x) => ({ amount: x.total, tax_rate: x.gstRate })), {
-      discount: num(h.quoteSummary.discount), charges: num(h.quoteSummary.charges),
+      discount: pick('discount', num(h.quoteSummary.discount)), charges: pick('charges', num(h.quoteSummary.charges)),
       defaultRate: num(s.gstRate, 18), mode, taxLabel: s.taxName || 'GST', roundOff: s.roundOff !== false,
     });
     const invoiceDate = str(req.body.invoiceDate, 10) || todayIso();
@@ -381,7 +414,7 @@ r.post('/order/:id/invoices', async (req, res, next) => {
       subtotal,
       discount: totals.discount,
       charges: totals.charges,
-      chargesLabel: sc.chargesLabel || 'Delivery',
+      chargesLabel: str(req.body.chargesLabel, 60) || sc.chargesLabel || 'Delivery',
       taxable: totals.taxable,
       taxes: totals.taxes,
       taxAmount: totals.gst,
@@ -605,7 +638,7 @@ r.get('/order/:id/sourcing', (req, res) => {
     const cost = p.supplierPrice != null ? num(p.supplierPrice) : null;
     const moq = num(p.supplierMoq ?? sup?.moq, 0);
     return {
-      productId: l.productId, name: l.productName, model: p.model || p.sku || '', qty: l.qty, unit: l.unit, gstRate: p.gstRate ?? null,
+      productId: l.productId, name: l.productName, model: p.model || p.sku || '', qty: l.qty, unit: l.unit, gstRate: l.gstRate ?? p.gstRate ?? null,
       supplierId: sup?.id || '', supplierName: sup?.name || '', supplierPhone: sup?.phone || sup?.whatsapp || '',
       cost, buy: cost != null ? r2(cost * l.qty) : null, marginEach: cost != null ? r2(l.unit - cost) : null,
       margin: cost != null ? r2((l.unit - cost) * l.qty) : null,
