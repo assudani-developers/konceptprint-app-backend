@@ -8,7 +8,8 @@ import { isTokenRevoked } from '../lib/infra/redisClient.js';
 import { withMeta, isHiddenWhenOut } from './catalog.js';
 import { UPLOAD_DIR } from './uploads.js';
 import { unitPrice, round2 } from '../lib/pricing.js';
-import { withPriceList, PRICE_LIST_IDS } from '../lib/productCats.js';
+import { withPriceList, PRICE_LIST_IDS, cleanTiers } from '../lib/productCats.js';
+import { withDeals, dealsFor } from '../lib/deals.js';
 import { quoteTotals, gstMode, quoteExpired, amountInWords, DEFAULT_QUOTE_TERMS, last10, giftBuild } from '../lib/showkaseLogic.js';
 import { rateLimit } from '../lib/rateLimit.js';
 import { emitRealtime } from '../lib/infra/realtime.js';
@@ -53,9 +54,25 @@ export function keepMockupHistory(oldList = [], newList = []) {
   });
 }
 
+// Once a quote is out, the client's prices are fixed: later changes to discounts or client rates don't touch it.
+const quoteOut = (status) => ['sent', 'approved'].includes(status);
+const dealsOf = (sc) => (quoteOut(sc.quoteStatus) ? sc.pricing || { rates: {}, rules: [] } : dealsFor(sc.customerId));
+
+// Quantity prices set for this one order: { productId: [{ min, price }] }.
+function cleanCustomTiers(raw) {
+  const out = {};
+  for (const [id, tiers] of Object.entries(raw && typeof raw === 'object' ? raw : {}).slice(0, 500)) {
+    const t = cleanTiers(tiers);
+    if (t.length) out[s(id, 60)] = t;
+  }
+  return out;
+}
+
 export function hydrateShowcase(sc, user) {
+  const deals = dealsOf(sc);
+  const { pricing, ...order } = sc;
   const allProducts = col('products').filter((p) => p.active);
-  const byId = Object.fromEntries(allProducts.map((p) => [p.id, withMeta(withPriceList(p, sc.priceList), user)]));
+  const byId = Object.fromEntries(allProducts.map((p) => [p.id, withMeta(withDeals(withPriceList(p, sc.priceList), deals, sc.customTiers?.[p.id]), user)]));
   const picked = new Set((sc.shortlist || []).map((i) => i.productId));
   const products = (sc.productIds || [])
     .map((id) => byId[id])
@@ -112,7 +129,7 @@ export function hydrateShowcase(sc, user) {
   const { discount, gst, total } = totals;
 
   return {
-    ...sc,
+    ...order,
     products,
     shortlist,
     quoteSummary: {
@@ -295,6 +312,8 @@ r.post('/', requireStaff, (req, res) => {
     createdBy: req.staff?.id || req.user?.id || '',
     productIds,
     customPrices: b.customPrices && typeof b.customPrices === 'object' ? b.customPrices : {},
+    customTiers: cleanCustomTiers(b.customTiers),
+    ...(shortlist.length ? { pricing: dealsFor(s(b.customerId, 60)) } : {}),
     shortlist,
     quoteStatus: shortlist.length ? 'sent' : 'draft',
     quoteVersion: 1,
@@ -336,7 +355,7 @@ r.post('/:slug/duplicate', requireStaff, (req, res) => {
     customerId: cust ? cust.id : src.customerId || '', clientGstin: cust ? cust.gstin || '' : src.clientGstin || '',
     budgetLabel: src.budgetLabel || '', notes: src.notes || '', discountPct: keepPrices ? src.discountPct || 0 : 0,
     validityDays: src.validityDays || 14, source: 'team', createdBy: req.staff?.id || '',
-    productIds, customPrices: keepPrices ? { ...(src.customPrices || {}) } : {}, shortlist,
+    productIds, customPrices: keepPrices ? { ...(src.customPrices || {}) } : {}, customTiers: keepPrices ? { ...(src.customTiers || {}) } : {}, shortlist,
     quoteStatus: 'draft', quoteVersion: 1, poNumber: '', approvedBy: '', views: 0, duplicatedFrom: src.id, userId: req.user?.id || null,
   });
   res.json({ ...hydrateShowcase(sc, req.user), skipped, products: productIds.length });
@@ -466,8 +485,10 @@ r.patch('/:slug', async (req, res) => {
   if (Array.isArray(b.productIds)) patch.productIds = b.productIds.map((x) => s(x, 60)).filter(Boolean);
   if (Array.isArray(b.giftBoxIds)) patch.giftBoxIds = b.giftBoxIds.map((x) => s(x, 60)).filter(Boolean);
   if (b.customPrices && typeof b.customPrices === 'object') patch.customPrices = b.customPrices;
+  if (b.customTiers && typeof b.customTiers === 'object') patch.customTiers = cleanCustomTiers(b.customTiers);
   if (['draft', 'sent', 'approved', 'changes_requested'].includes(b.quoteStatus)) {
     patch.quoteStatus = b.quoteStatus;
+    if (b.quoteStatus === 'sent' || (b.quoteStatus === 'approved' && !quoteOut(sc.quoteStatus))) patch.pricing = dealsFor(patch.customerId ?? sc.customerId);
     const now = new Date().toISOString();
     if (b.quoteStatus === 'sent') {
       patch.quoteVersion = (sc.quoteVersion || 1) + 1;

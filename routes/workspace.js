@@ -13,7 +13,7 @@ import { parseCatalogueUpload } from '../lib/catalogueOcr.js';
 import { optionalUser, requireManager, canSeeCosts, WORKSPACE_ROLES } from '../lib/auth.js';
 import { emitRealtime } from '../lib/infra/realtime.js';
 import { runJsonBackup } from '../lib/infra/backup.js';
-import { getCacheStats, getCircuitState, getQueueStats, isRedisReady, runWithSerializedLock } from '../lib/infra/redisClient.js';
+import { cacheDelPrefix, getCacheStats, getCircuitState, getQueueStats, isRedisReady, runWithSerializedLock } from '../lib/infra/redisClient.js';
 import { getLatencySummary } from '../lib/infra/observability.js';
 import { productionOut } from './customers.js';
 import { hydrateShowcase } from './showcases.js';
@@ -24,7 +24,11 @@ import fs from 'fs';
 import os from 'os';
 import { UPLOAD_DIR } from './uploads.js';
 import { ocrImageBuffer } from '../lib/catalogueOcr.js';
-import { catIdsOf, inCategory, normCatIds, cleanPriceLists, isUnlimited, PRICE_LISTS } from '../lib/productCats.js';
+import bcrypt from 'bcryptjs';
+import { randomBytes } from 'crypto';
+import { unitPrice } from '../lib/pricing.js';
+import { cleanRule, dealsFor, discountRules, withDeals } from '../lib/deals.js';
+import { withPriceList, catIdsOf, inCategory, normCatIds, cleanPriceLists, isUnlimited, PRICE_LISTS } from '../lib/productCats.js';
 
 const ocrUpload = multer({
   storage: multer.memoryStorage(),
@@ -425,6 +429,7 @@ export function buildProductBatch(rows, categories = col('categories'), products
 
 function settingsPayload(s) {
   return {
+    vendorPinSet: !!s.vendorPinHash,
     storeName: s.storeName,
     workspaceName: s.workspaceName || s.storeName,
     workspaceInitials: s.workspaceInitials || 'KP',
@@ -512,7 +517,8 @@ r.get('/', optionalUser, (req, res) => {
     priceLists: PRICE_LISTS,
     purchaseOrders: managers ? col('purchaseOrders').map(poOut) : [],
     jobWork: managers ? col('jobWork').map(jobOut) : [],
-    catalogueLinks: col('catalogueLinks'),
+    catalogueLinks: col('catalogueLinks').map(linkOut),
+    discountRules: discountRules(),
     products: col('products').map((p) => workspaceProduct(p, managers)),
     giftBoxes: col('giftBoxes'),
     categories: categoriesWithCounts(),
@@ -2521,7 +2527,7 @@ r.get('/products', (req, res) => {
   list.sort(sorters[req.query.sort] || sorters.newest);
   res.json(list);
 });
-r.patch('/products/:id', (req, res) => {
+r.patch('/products/:id', async (req, res) => {
   const p = findById('products', req.params.id);
   if (!p) return res.status(404).json({ error: 'Product not found' });
   const b = req.body || {};
@@ -2595,21 +2601,126 @@ r.patch('/products/:id', (req, res) => {
     insert('stockMoves', { item: p.name, productId: p.id, type: delta > 0 ? 'in' : 'out', taxType: 'gst', delta, qty: Math.abs(delta), gstBalance: nextGst, nonGstBalance: nextNonGst, balance: patch.stock, reason: str(b.stockReason, 120) || 'Stock correction', ref: p.sku, by: staffName(req), at: new Date().toISOString() });
   }
   const updated = update('products', p.id, patch);
+  await cacheDelPrefix('api:');
   logActivity('Product updated', updated.name, updated.sku, '', staffName(req));
   res.json(workspaceProduct(updated, canSeeCosts(req.staff)));
 });
 
-r.delete('/products/:id', (req, res) => {
+r.delete('/products/:id', async (req, res) => {
   if (!canSeeCosts(req.staff)) return res.status(403).json({ error: 'Only owners, admins and managers can delete products.' });
   const p = findById('products', req.params.id);
   if (!p) return res.status(404).json({ error: 'Product not found' });
   remove('products', p.id);
+  await cacheDelPrefix('api:');
   logActivity('Product deleted', p.name, p.sku || '', '', staffName(req));
   res.json({ ok: true });
 });
 
+// ---- Vendor popup: who we buy a product from and at what price, behind its own PIN ----
+const VENDOR_TRIES = 5;
+const VENDOR_WAIT_MS = 15 * 60e3;
+const vendorMisses = new Map(); // staff id -> { n, until }
+const missOf = (id) => { const m = vendorMisses.get(id); return m && m.until > Date.now() ? m : { n: 0, until: 0 }; };
+const addMiss = (id) => vendorMisses.set(id, { n: missOf(id).n + 1, until: Date.now() + VENDOR_WAIT_MS });
+const tooMany = (res) => res.status(429).json({ error: 'Too many wrong tries. Try again in 15 minutes.' });
+
+// Only the owner makes the PIN, in Settings. Replacing one needs the owner's own login password,
+// so an unlocked phone is not enough.
+r.put('/vendor-pin', async (req, res, next) => {
+  try {
+    if (req.staff?.role !== 'Owner') return res.status(403).json({ error: 'Only the owner can make or reset the vendor PIN.' });
+    const pin = String(req.body?.pin ?? '');
+    if (!/^\d{4,8}$/.test(pin)) return res.status(400).json({ error: 'The PIN must be 4 to 8 digits.' });
+    if (getSettings().vendorPinHash) {
+      const key = `set:${req.staff.id}`;
+      if (missOf(key).n >= VENDOR_TRIES) return tooMany(res);
+      const me = findById(req.staff.kind === 'admin' ? 'admins' : 'users', req.staff.id);
+      if (!me?.passwordHash) return res.status(400).json({ error: 'Your account has no password yet. Set one in Account first, then reset the PIN.' });
+      // Counted before the check, so many tries sent at once are still limited.
+      addMiss(key);
+      if (!(await bcrypt.compare(String(req.body?.loginPassword ?? ''), me.passwordHash))) return res.status(403).json({ error: 'Your account password is not right.' });
+    }
+    const reset = !!getSettings().vendorPinHash;
+    setSettings({ vendorPinHash: await bcrypt.hash(pin, 10) });
+    vendorMisses.clear();
+    logActivity(reset ? 'Vendor PIN reset' : 'Vendor PIN made', '', '', '', staffName(req));
+    res.json({ ok: true });
+  } catch (e) { next(e); }
+});
+
+r.post('/products/:id/vendor', async (req, res, next) => {
+  try {
+    const hash = getSettings().vendorPinHash;
+    if (!hash) return res.status(409).json({ error: 'The vendor PIN is not made yet. The owner can make it in Settings.' });
+    if (missOf(req.staff.id).n >= VENDOR_TRIES) return tooMany(res);
+    // Counted before the check, so many tries sent at once are still limited.
+    addMiss(req.staff.id);
+    if (!(await bcrypt.compare(String(req.body?.pin ?? ''), hash))) return res.status(403).json({ error: 'Wrong PIN.' });
+    vendorMisses.delete(req.staff.id);
+    const p = findById('products', req.params.id);
+    if (!p) return res.status(404).json({ error: 'Product not found' });
+    const sup = p.supplierId ? findById('suppliers', p.supplierId) : null;
+    const cost = p.supplierPrice != null && p.supplierPrice !== '' ? num(p.supplierPrice, 0) : null;
+    logActivity('Vendor details opened', p.name, p.sku || '', '', staffName(req));
+    res.json({
+      product: { id: p.id, name: p.name, sku: p.sku || '', unitLabel: p.unitLabel || 'pcs' },
+      vendor: sup ? Object.fromEntries(['id', 'name', 'contactPerson', 'phone', 'email', 'city', 'address', 'gstin', 'supplies', 'leadDays', 'notes'].map((k) => [k, sup[k] ?? ''])) : null,
+      cost,
+      selling: [...(p.tiers || [])].sort((a, b) => a.min - b.min).map((t) => ({
+        min: t.min, price: t.price,
+        ...(cost != null ? { profit: Math.round((t.price - cost) * 100) / 100, profitPct: t.price > 0 ? Math.round(((t.price - cost) / t.price) * 1000) / 10 : 0 } : {}),
+      })),
+      boughtFrom: boughtFrom(p),
+    });
+  } catch (e) { next(e); }
+});
+
+// ---- Discounts: by quantity, category, tag, product, price range and client ----
+r.get('/discounts', (_req, res) => res.json(discountRules()));
+r.post('/discounts', requireManager, (req, res) => {
+  const { rule, error } = cleanRule(req.body);
+  if (error) return res.status(400).json({ error });
+  if (discountRules().length >= 300) return res.status(400).json({ error: 'Delete some old discounts first.' });
+  const row = { id: code('DSC'), ...rule, createdAt: new Date().toISOString(), by: staffName(req) };
+  setSettings({ discountRules: [row, ...discountRules()] });
+  logActivity('Discount added', row.name, `${row.pct}%`, '', staffName(req));
+  res.status(201).json(row);
+});
+r.patch('/discounts/:id', requireManager, (req, res) => {
+  const old = discountRules().find((x) => x.id === req.params.id);
+  if (!old) return res.status(404).json({ error: 'Discount not found' });
+  const { rule, error } = cleanRule({ ...old, ...req.body });
+  if (error) return res.status(400).json({ error });
+  const row = { ...old, ...rule };
+  setSettings({ discountRules: discountRules().map((x) => (x.id === old.id ? row : x)) });
+  logActivity('Discount changed', row.name, `${row.pct}%${row.active ? '' : ' (off)'}`, '', staffName(req));
+  res.json(row);
+});
+r.delete('/discounts/:id', requireManager, (req, res) => {
+  const old = discountRules().find((x) => x.id === req.params.id);
+  if (!old) return res.status(404).json({ error: 'Discount not found' });
+  setSettings({ discountRules: discountRules().filter((x) => x.id !== old.id) });
+  logActivity('Discount deleted', old.name, '', '', staffName(req));
+  res.json({ ok: true });
+});
+
+// What a client pays for each product at a quantity. Used while making a bill.
+r.post('/price-check', (req, res) => {
+  const c = req.body?.customerId ? findById('customers', str(req.body.customerId, 60)) : null;
+  const deals = dealsFor(c?.id);
+  const items = (Array.isArray(req.body?.items) ? req.body.items : []).slice(0, 100).map((i) => {
+    const p = findById('products', str(i?.productId, 80));
+    if (!p) return null;
+    const qty = Math.max(1, Math.floor(num(i.qty, 1)));
+    const mine = withDeals(withPriceList(p, c?.priceList), deals);
+    return { productId: p.id, qty, unit: unitPrice(mine, qty), listUnit: unitPrice(p, qty), source: mine.priceSource || (c?.priceList && p.priceLists?.[c.priceList]?.length ? 'price list' : '') };
+  }).filter(Boolean);
+  res.json({ items });
+});
+
 // ---- Catalogue links: public links per kind of product (Diaries, Pens, Diwali gifts…) ----
-const linkOut = (l) => ({ ...l, productCount: linkProductsFor(l).length });
+// clientGone: made for a client who was deleted since, so no client page shows it any more.
+export const linkOut = (l) => ({ ...l, productCount: linkProductsFor(l).length, ...(l.customerId && !findById('customers', l.customerId) ? { clientGone: true } : {}) });
 function linkFields(b) {
   const out = {};
   if (b.name != null) out.name = str(b.name, 80);
@@ -2630,12 +2741,12 @@ r.post('/catalogue-links', (req, res) => {
   if (!f.name) return res.status(400).json({ error: 'Give the link a name, e.g. Diwali gifts.' });
   if (f.maxPrice && f.minPrice > f.maxPrice) return res.status(400).json({ error: 'The lowest price is above the highest price.' });
   const base = slugify(f.name) || 'catalogue';
-  const slug = col('catalogueLinks').some((l) => l.slug === base) ? `${base}-${Date.now().toString(36).slice(-4)}` : base;
   // Made for one client: find them by mobile (or add them) and keep the link on their record.
   const b = req.body || {};
   const phone10 = last10(str(b.clientPhone, 30));
-  let customer = null;
-  if (phone10.length === 10) {
+  let customer = b.customerId ? findById('customers', str(b.customerId, 60)) : null;
+  if (b.customerId && !customer) return res.status(404).json({ error: 'Customer not found' });
+  if (!customer && phone10.length === 10) {
     customer = col('customers').find((c) => last10(c.mobile || '') === phone10) || null;
     if (!customer) {
       const nm = str(b.clientName, 120) || `+91 ${phone10}`;
@@ -2645,9 +2756,13 @@ r.post('/catalogue-links', (req, res) => {
       });
     }
   }
+  // A client's link shows their own prices, so its address has a random ending nobody can guess.
+  const slug = customer ? `${base}-${randomBytes(5).toString('hex')}`
+    : col('catalogueLinks').some((l) => l.slug === base) ? `${base}-${Date.now().toString(36).slice(-4)}` : base;
+  if (customer?.priceList && !f.priceList) f.priceList = customer.priceList;
   const row = insert('catalogueLinks', {
     categoryIds: [], tags: [], productIds: [], intro: '', showPrices: true, active: true, views: 0, enquiries: 0, ...f, slug,
-    ...(customer ? { customerId: customer.id, clientName: str(b.clientName, 120) || customer.name, clientPhone: phone10 } : {}),
+    ...(customer ? { customerId: customer.id, clientName: str(b.clientName, 120) || customer.name, clientPhone: phone10 || last10(customer.mobile || '') } : {}),
   });
   if (customer) {
     const sent = { linkId: row.id, slug: row.slug, name: row.name, at: new Date().toISOString(), by: staffName(req) };

@@ -3,8 +3,10 @@
 import { Router } from 'express';
 import { col, findById, insert, update, remove, getSettings, setSettings, code } from '../lib/db.js';
 import { runWithSerializedLock } from '../lib/infra/redisClient.js';
-import { allocateInvoiceNumber, invoiceOut } from './workspace.js';
+import { allocateInvoiceNumber, invoiceOut, linkOut } from './workspace.js';
 import { canSeeCosts } from '../lib/auth.js';
+import { discountRules } from '../lib/deals.js';
+import { cleanTiers } from '../lib/productCats.js';
 import { hydrateShowcase } from './showcases.js';
 import {
   orderPipeline, latestOrder, defaultOrderTab, ORDER_STAGES, STAGE_STEPS, last10, isGstin, gstinState, r2,
@@ -206,7 +208,28 @@ r.get('/:id', (req, res) => {
   const phone = last10(c.mobile);
   const samples = col('samples').filter((s) => s.customerId === c.id || (phone && last10(s.clientPhone) === phone)
     || (!phone && str(s.clientName).toLowerCase() === str(c.company || c.name).toLowerCase()));
-  res.json({ ...customerOut(c, orders), samples });
+  res.json({ ...customerOut(c, orders), samples, ...clientDeals(c) });
+});
+
+// Everything made for this client alone: their links, their quantity prices and their discounts.
+function clientDeals(c) {
+  return {
+    links: col('catalogueLinks').filter((l) => l.customerId === c.id).map(linkOut).sort((a, b) => ms(b.createdAt) - ms(a.createdAt)),
+    rateList: Object.entries(c.rates || {}).map(([id, tiers]) => { const p = findById('products', id); return p ? { productId: id, name: p.name, unitLabel: p.unitLabel || 'pcs', tiers, listTiers: p.tiers || [] } : null; }).filter(Boolean),
+    discounts: discountRules().filter((x) => x.customerIds?.includes(c.id)),
+  };
+}
+
+// A product's quantity prices for this client. An empty list goes back to the normal prices.
+r.put('/:id/rates', (req, res) => {
+  const c = findById('customers', req.params.id);
+  if (!c) return res.status(404).json({ error: 'Customer not found' });
+  const p = findById('products', str(req.body?.productId, 80));
+  if (!p) return res.status(404).json({ error: 'Product not found' });
+  const tiers = cleanTiers(req.body?.tiers);
+  const rates = { ...(c.rates || {}) };
+  if (tiers.length) rates[p.id] = tiers; else delete rates[p.id];
+  res.json(clientDeals(update('customers', c.id, { rates })));
 });
 
 r.patch('/:id', (req, res) => {
