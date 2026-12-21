@@ -151,7 +151,17 @@ test('Showkase-style workspace features', { skip: SKIP_REASON }, async (t) => {
   await t.test('roles: sales staff cannot see suppliers or costs; clients can only shortlist/approve', async () => {
     const add = await call('POST', '/api/workspace/team', { name: 'Sam Sales', email: `sam${runId}@example.com`, role: 'Sales' }, owner);
     assert.equal(add.status, 200);
-    const reg = (await call('POST', '/api/auth/register', { name: 'Sam Sales', email: `sam${runId}@example.com`, password: 'secret12' })).body;
+    // Signing up with a team member's email is not enough: the emailed code must be entered first.
+    const signup = (await call('POST', '/api/auth/register', { name: 'Sam Sales', email: `sam${runId}@example.com`, password: 'secret12' })).body;
+    assert.equal(signup.user.workspaceRole, null);
+    const blocked = await call('GET', '/api/workspace', null, signup.token);
+    assert.equal(blocked.status, 403);
+    assert.equal(blocked.body.needsEmailCheck, true);
+    assert.equal(signup.requires2fa, true);
+    const again = (await call('POST', '/api/auth/login', { email: `sam${runId}@example.com`, password: 'secret12' })).body;
+    assert.equal(again.requires2fa, true);
+    assert.equal(again.token, undefined);
+    const reg = (await call('POST', '/api/auth/verify-2fa', { challengeToken: again.challengeToken, code: again.testOtp })).body;
     assert.equal(reg.user.workspaceRole, 'Sales');
     const ws = (await call('GET', '/api/workspace', null, reg.token)).body;
     assert.equal(ws.me.canSeeCosts, false);
@@ -165,6 +175,27 @@ test('Showkase-style workspace features', { skip: SKIP_REASON }, async (t) => {
     assert.equal(client.discountPct, 0);
     assert.notEqual(client.title, 'free');
     assert.equal(client.quoteStatus, 'approved');
+  });
+
+  await t.test('team access: nobody gets in by typing a team or owner email; the owner can approve; a new password ends old logins', async () => {
+    const email = `ravi${runId}@example.com`;
+    const outsider = (await call('POST', '/api/auth/register', { name: 'Stranger', email: `x${runId}@example.com`, password: 'secret12' })).body;
+    const member = (await call('POST', '/api/workspace/team', { name: 'Ravi', email, role: 'Admin' }, owner)).body;
+    assert.equal(member.loginPending, false);
+    // Changing an existing account's email to the member's must not open the workspace either.
+    const moved = (await call('PUT', '/api/auth/credentials', { currentPassword: 'secret12', email }, outsider.token)).body;
+    assert.equal(moved.user.workspaceRole, null);
+    assert.equal((await call('GET', '/api/workspace', null, moved.token)).status, 403);
+    const ownerEmail = process.env.ADMIN_EMAIL || 'admin@konceptprint.in';
+    assert.equal((await call('POST', '/api/auth/register', { name: 'Fake owner', email: ownerEmail, password: 'secret12' })).status, 409);
+
+    assert.equal((await call('GET', '/api/workspace/team', null, owner)).body.find((m) => m.id === member.id).loginPending, true);
+    assert.equal((await call('PATCH', `/api/workspace/team/${member.id}`, { approveLogin: true }, owner)).body.loginPending, false);
+    assert.equal((await call('GET', '/api/workspace', null, moved.token)).status, 200);
+
+    const changed = (await call('PUT', '/api/auth/credentials', { currentPassword: 'secret12', newPassword: 'another12' }, moved.token)).body;
+    assert.equal((await call('GET', '/api/workspace', null, moved.token)).status, 401);
+    assert.equal((await call('GET', '/api/workspace', null, changed.token)).status, 200);
   });
 
   await t.test('leads: mobile or email required, duplicates, call log, lost reason, follow-up kind', async () => {

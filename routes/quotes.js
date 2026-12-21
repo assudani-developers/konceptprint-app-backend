@@ -27,7 +27,7 @@ r.post('/', optionalUser, (req, res) => {
 });
 
 r.get('/mine', requireUser, (req, res) => {
-  res.json(col('quotes').filter((q) => q.userId === req.user.id || q.email === req.user.email));
+  res.json(col('quotes').filter((q) => q.userId === req.user.id || (req.user.emailVerified !== false && q.email === req.user.email)));
 });
 
 export default r;

@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { orderInvoicePath } from '../lib/invoicePage.js';
 import {
   col, insert, findById, getSettings, setSettings, code, update,
   withTransaction, atomicStockDelta, runIdempotent, upsertRowDirect,
@@ -123,14 +124,14 @@ r.post('/', optionalUser, rateLimit({ tier: 'order', windowMs: 10 * 60e3, max: 4
 });
 
 r.get('/mine', requireUser, (req, res) => {
-  res.json(col('orders').filter((o) => o.userId === req.user.id || o.address?.email === req.user.email));
+  res.json(col('orders').filter((o) => o.userId === req.user.id || (req.user.emailVerified !== false && o.address?.email === req.user.email)));
 });
 
 r.get('/:id', (req, res) => {
   const o = findById('orders', req.params.id);
   if (!o) return res.status(404).json({ error: 'Order not found' });
   const { internalNote, idempotencyKey, ...pub } = o;
-  res.json({ order: pub });
+  res.json({ order: { ...pub, invoiceUrl: orderInvoicePath(o.id) } });
 });
 
 r.post('/:id/cancel', requireUser, (req, res) => {

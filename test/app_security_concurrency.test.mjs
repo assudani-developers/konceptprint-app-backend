@@ -109,6 +109,15 @@ test('Koncept App Backend Security, RBAC, Concurrency & Reliability Suite', { sk
     assert.equal(ws.me.canSeeCosts, true);
   });
 
+  await t.test('0b. Team members can export their own data; visitors cannot; passwords are never included', async () => {
+    assert.equal((await fetch(`${BASE}/api/auth/export-data`)).status, 401);
+    const res = await fetch(`${BASE}/api/auth/export-data`, { headers: AUTH });
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    assert.equal(JSON.parse(text).profile.workspaceRole, 'Owner');
+    assert.equal(/passwordHash/i.test(text), false);
+  });
+
   await t.test('1. CORS allowlist & Helmet headers work for mobile app and allowed web origins', async () => {
     const mobile = await fetch(`${BASE}/api/settings`);
     assert.equal(mobile.status, 200);

@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import { col, insert, update, remove, findById, code, getSettings } from '../lib/db.js';
-import { signToken, requireUser, publicUser, revokeRequestToken, readTokenFromReq, staffForToken, staffForEmail } from '../lib/auth.js';
+import { signToken, requireUser, publicUser, revokeRequestToken, readTokenFromReq, staffForToken, staffForEmail, isTeamEmail } from '../lib/auth.js';
 import { isTokenRevoked } from '../lib/infra/redisClient.js';
 import { rateLimit } from '../lib/rateLimit.js';
 import { send2faCodeEmail, sendEmail } from '../lib/mailer.js';
@@ -18,6 +18,7 @@ const otpEqual = (a, b) => {
   const y = Buffer.from(String(b || ''), 'hex');
   return x.length === y.length && x.length > 0 && crypto.timingSafeEqual(x, y);
 };
+const sameEmail = (a, b) => !!a && String(a).toLowerCase() === String(b || '').toLowerCase();
 const maskEmail = (email) => {
   const [u, d] = String(email || '').split('@');
   if (!d) return email || '';
@@ -90,7 +91,7 @@ async function start2faChallenge({ actorType, actor }) {
   };
 }
 
-r.post('/register', limiter, (req, res) => {
+r.post('/register', limiter, async (req, res) => {
   const name = clean(req.body.name);
   const email = clean(req.body.email).toLowerCase();
   const phone = clean(req.body.phone);
@@ -99,7 +100,7 @@ r.post('/register', limiter, (req, res) => {
   if (!name || !email || password.length < 6) return res.status(400).json({ error: 'Name, email and a 6+ character password are required.' });
   if (!/^\S+@\S+\.\S+$/.test(email)) return res.status(400).json({ error: 'Please enter a valid email.' });
   if (phone && !/^[+\d\s-]{10,15}$/.test(phone)) return res.status(400).json({ error: 'Please enter a valid phone number.' });
-  if (findLogin(email)) return res.status(409).json({ error: 'An account with this email already exists. Try logging in.' });
+  if (findLogin(email) || findAdminLogin(email)) return res.status(409).json({ error: 'An account with this email already exists. Try logging in.' });
   const company = clean(req.body.company);
   if (accountType === 'business' && !company) return res.status(400).json({ error: 'Company name is required for business accounts.' });
   const user = insert('users', {
@@ -108,12 +109,15 @@ r.post('/register', limiter, (req, res) => {
     gstin: accountType === 'business' ? clean(req.body.gstin).toUpperCase() : '',
     addresses: [], wishlist: [], tags: [], active: true,
     twoFactorEnabled: req.body.twoFactorEnabled === true,
+    emailVerified: false,
     passwordHash: bcrypt.hashSync(password, 10),
   });
   if (accountType === 'business') {
     insert('leads', { name, company, email, phone, source: 'Business signup (App)', stage: 'new', value: 0, userId: user.id, tags: [] });
   }
-  res.json({ token: signToken({ sub: user.id, role: 'customer' }), user: withRole(user) });
+  // Team members enter an emailed code once; the workspace opens after that.
+  const check = isTeamEmail(email) ? await start2faChallenge({ actorType: 'user', actor: user }) : null;
+  res.json({ token: signToken({ sub: user.id, role: 'customer' }), user: withRole(user), ...(check?.mailDelivered || check?.testOtp ? check : {}) });
 });
 
 r.post('/login', limiter, async (req, res) => {
@@ -140,6 +144,11 @@ r.post('/login', limiter, async (req, res) => {
   const needs2fa = user.twoFactorEnabled === true || (s.requireTwoFactor === true && user.twoFactorEnabled !== false && !!user.email);
   if (needs2fa) {
     return res.json(await start2faChallenge({ actorType: 'user', actor: user }));
+  }
+  if (user.emailVerified === false && isTeamEmail(user.email)) {
+    const check = await start2faChallenge({ actorType: 'user', actor: user });
+    // Without working email they still get in as a customer, and the owner can approve them on the Team page.
+    if (check.mailDelivered || check.testOtp) return res.json(check);
   }
 
   update('users', user.id, { lastLoginAt: new Date().toISOString() });
@@ -174,7 +183,7 @@ r.post('/verify-2fa', otpLimiter, (req, res) => {
   }
   const u = findById('users', ch.actorId);
   if (!u || u.active === false) return res.status(403).json({ error: 'Account unavailable.' });
-  update('users', u.id, { lastLoginAt: new Date().toISOString() });
+  update('users', u.id, { lastLoginAt: new Date().toISOString(), ...(sameEmail(ch.email, u.email) ? { emailVerified: true } : {}) });
   res.json({ token: signToken({ sub: u.id, role: 'customer' }), user: withRole(u) });
 });
 
@@ -290,11 +299,13 @@ r.put('/credentials', async (req, res) => {
         }
       }
     }
-    return res.json({ ok: true, user: adminUser(upd) });
+    return res.json({ ok: true, user: adminUser(upd), token: signToken({ sub: actor.id, role: 'staff' }) });
   }
 
+  if (patch.email && !sameEmail(patch.email, oldEmail)) patch.emailVerified = false;
   const upd = update('users', actor.id, patch);
-  return res.json({ ok: true, user: withRole(upd) });
+  // A new password logs out the other devices; this one gets a fresh login.
+  return res.json({ ok: true, user: withRole(upd), token: signToken({ sub: actor.id, role: 'customer' }) });
 });
 
 r.post('/forgot-password', otpLimiter, async (req, res) => {
@@ -411,7 +422,7 @@ r.post('/reset-password', otpLimiter, (req, res) => {
   resetSendHistory.delete(row.actorId);
   const hash = bcrypt.hashSync(pw, 10);
   if (row.actorType === 'admin') update('admins', row.actorId, { passwordHash: hash });
-  else update('users', row.actorId, { passwordHash: hash });
+  else update('users', row.actorId, { passwordHash: hash, ...(sameEmail(row.email, findById('users', row.actorId)?.email) ? { emailVerified: true } : {}) });
   res.json({ ok: true });
 });
 
@@ -530,7 +541,14 @@ function anonymizeUserAccount(user) {
   return archivedAt;
 }
 
-r.get('/export-data', requireUser, (req, res) => {
+r.get('/export-data', async (req, res, next) => {
+  const t = readTokenFromReq(req);
+  if (t?.role !== 'staff') return requireUser(req, res, next);
+  if (await isTokenRevoked(t.jti)) return res.status(401).json({ error: 'Please log in to continue.' });
+  const a = staffForToken(t) && col('admins').find((x) => x.id === t.sub);
+  if (!a) return res.status(401).json({ error: 'Please log in to continue.' });
+  return res.json({ exportedAt: new Date().toISOString(), profile: adminUser(a), orders: [] });
+}, (req, res) => {
   const myOrders = col('orders')
     .filter((o) => o.userId === req.user.id || (o.address?.email && String(o.address.email).toLowerCase() === String(req.user.email || '').toLowerCase()))
     .map((o) => ({

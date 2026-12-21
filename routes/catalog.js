@@ -55,7 +55,8 @@ r.get('/settings', async (_req, res) => {
     const keys = ['storeName', 'workspaceName', 'workspaceInitials', 'brandColor', 'logoUrl', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'gstRate', 'freeShippingAbove', 'shippingFee', 'businessDiscount', 'resellerDiscount', 'bulkQuoteMin', 'retailEnabled', 'publicWebUrl', 'announcement', 'announcementCode', 'instagram', 'facebook', 'linkedin', 'gstin', 'stats', 'testimonials', 'upiId', 'bankDetails', 'storeState', 'codEnabled', 'codFee', 'codMaxOrder', 'shippingZones', 'prepaidDiscountPct', 'home', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated'];
     return Object.fromEntries(keys.map((k) => [k, s[k]]));
   });
-  res.json(out);
+  // Newest / oldest supported Play Store build. 0 means "do not ask anyone to update".
+  res.json({ ...out, appUpdate: { latestBuild: Number(process.env.ANDROID_LATEST_BUILD) || 0, minBuild: Number(process.env.ANDROID_MIN_BUILD) || 0 } });
 });
 
 r.get('/categories', async (_req, res) => {

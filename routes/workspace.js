@@ -1780,7 +1780,7 @@ r.put('/products/bulk', optionalUser, (req, res) => {
   }
 
   logActivity('Sheet updated', `${updatedList.length} updated, ${createdList.length} added`, '', '', actor);
-  emitRealtime('products:updated', { count: updatedList.length + createdList.length });
+  emitRealtime('workspace', 'products:updated', { count: updatedList.length + createdList.length });
   res.json({
     ok: true,
     updatedCount: updatedList.length,
@@ -2293,7 +2293,8 @@ function ownerOrAdmin(req, res, next) {
   if (!['Owner', 'Admin'].includes(req.staff?.role)) return res.status(403).json({ error: 'Only the owner or an admin can change this.' });
   next();
 }
-const teamOut = (m) => ({ ...m, role: roleOf(m.role), canSeeSupplierCost: ['Owner', 'Admin', 'Manager'].includes(roleOf(m.role)) });
+const loginOf = (m) => col('users').find((u) => String(u.email || '').toLowerCase() === String(m.email || '').toLowerCase());
+const teamOut = (m) => ({ ...m, loginPending: loginOf(m)?.emailVerified === false, role: roleOf(m.role), canSeeSupplierCost: ['Owner', 'Admin', 'Manager'].includes(roleOf(m.role)) });
 r.get('/team', (_req, res) => res.json(col('team').map(teamOut)));
 r.post('/team', ownerOrAdmin, (req, res) => {
   const name = str(req.body.name, 100);
@@ -2327,6 +2328,10 @@ r.patch('/team/:id', ownerOrAdmin, (req, res) => {
   const losingOwner = roleOf(cur.role) === 'Owner' && ((patch.role && patch.role !== 'Owner') || patch.active === false);
   if (losingOwner && owners.length <= 1 && !col('admins').some((a) => a.role === 'owner' && a.active !== false)) return res.status(400).json({ error: 'Keep at least one active owner.' });
   if ((patch.role === 'Owner' || roleOf(cur.role) === 'Owner') && req.staff?.role !== 'Owner') return res.status(403).json({ error: 'Only the owner can change an owner.' });
+  if (req.body.approveLogin === true) {
+    const login = loginOf(cur);
+    if (login) { update('users', login.id, { emailVerified: true }); logActivity('Team login approved', cur.name, cur.email, '', staffName(req)); }
+  }
   res.json(teamOut(update('team', cur.id, patch)));
 });
 

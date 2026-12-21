@@ -3,8 +3,8 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import express from 'express';
-import { loadDb, close, insert, getSnapshot, pingDb, dbDriver } from './lib/db.js';
-import { verifyJwt } from './lib/auth.js';
+import { loadDb, close, insert, findById, getSnapshot, pingDb, dbDriver } from './lib/db.js';
+import { identifyToken } from './lib/auth.js';
 import {
   corsMiddleware,
   createErrorTracker,
@@ -13,6 +13,7 @@ import {
 } from './lib/infra/security.js';
 import { closeRedis, createSmartRateLimiter, getQueueStats, isRedisReady } from './lib/infra/redisClient.js';
 import { requestObservabilityMiddleware } from './lib/infra/observability.js';
+import { startLiveUpdates } from './lib/live.js';
 import { initRealtime } from './lib/infra/realtime.js';
 import { runJsonBackup } from './lib/infra/backup.js';
 import authRoutes from './routes/auth.js';
@@ -27,7 +28,7 @@ import { createWaRouter, createWaWebhookRouter } from './routes/wa.js';
 import { waWeb } from './services/waWebClient.js';
 import uploadRoutes, { UPLOAD_DIR } from './routes/uploads.js';
 import { renderShowcasePage } from './lib/showcasePage.js';
-import { renderInvoicePage } from './lib/invoicePage.js';
+import { renderInvoicePage, renderOrderInvoicePage } from './lib/invoicePage.js';
 import { renderNotePage } from './lib/notePages.js';
 import { renderGiftPage } from './lib/giftPage.js';
 import { renderPolicyPage } from './lib/policyPage.js';
@@ -41,7 +42,11 @@ await loadDb();
 
 const app = express();
 const server = http.createServer(app);
-initRealtime(server, { verifyToken: verifyJwt });
+initRealtime(server, {
+  identify: identifyToken,
+  canWatchOrder: (id, { who }) => { const o = findById('orders', id); return !!o && (who?.staff || !o.userId || o.userId === who?.sub); },
+});
+startLiveUpdates();
 
 export const errorTracker = createErrorTracker({
   serviceName: 'app-backend',
@@ -111,6 +116,7 @@ app.get('/', (_req, res) => res.json({ service: 'FlowKase Studio API', health: '
 app.get('/showcase/:slug', renderShowcasePage);
 app.get('/board/:slug', renderShowcasePage);
 app.get('/invoice/:id', renderInvoicePage);
+app.get('/order-invoice/:id', renderOrderInvoicePage);
 app.get('/note/:kind/:id', renderNotePage);
 app.get('/gift/:id', renderGiftPage);
 app.get('/policies', (req, res) => renderPolicyPage(req, res, 'privacy-policy'));
