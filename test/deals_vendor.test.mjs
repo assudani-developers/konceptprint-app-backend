@@ -165,6 +165,61 @@ test('Pricing for clients and vendor popup', { skip: SKIP_REASON }, async (t) =>
     assert.deepEqual(ok.selling.map((x) => x.profit), [50, 40, 30]);
     const all = JSON.stringify((await call('GET', W, null, owner)).body.settings) + JSON.stringify((await call('GET', '/api/settings')).body);
     assert.ok(all.includes('"vendorPinSet":true') && !all.includes('vendorPinHash') && !all.includes('$2'), 'the hash stays on the server');
+    assert.equal(ok.vendors.length, 1, 'an old single supplier shows as one vendor');
+
+    // The same product from three places.
+    const mk = async (name) => (await call('POST', `${W}/suppliers`, { name, phone: '98111', city: 'Delhi', bankDetails: 'SECRET-BANK', paymentTerms: '30 days' }, owner)).body;
+    const [b2, b3] = [await mk('Second Vendor'), await mk('Third Vendor')];
+    const save = (body, token = owner) => call('PATCH', `${W}/products/${p.id}`, body, token);
+    const three = [{ supplierId: sup.id, price: 50, main: true }, { supplierId: b2.id, price: 44, moq: 100, leadDays: 3, code: 'S-9' }, { supplierId: b3.id, price: 40, available: 'no' }];
+    let got = (await save({ vendors: [...three, three[1], { supplierId: 'nobody', price: 1 }] })).body;
+    assert.deepEqual(got.vendors.map((v) => [v.name, v.main, v.cheapest]), [['Secret Vendor', true, false], ['Second Vendor', false, true], ['Third Vendor', false, false]], 'no doubles or unknown vendors; one with no stock is not the cheapest');
+    const multi = (await see('482913')).body;
+    assert.deepEqual(multi.vendors.map((v) => v.price), [50, 44, 40]);
+    assert.equal(multi.vendors[1].paymentTerms, '30 days');
+    assert.ok(!JSON.stringify(multi).includes('SECRET-BANK'), 'bank details stay on the vendors page');
+
+    // Older app versions send one supplier and must not wipe the others.
+    got = (await save({ name: 'Renamed', supplierId: sup.id, supplierPrice: '52' })).body;
+    assert.deepEqual(got.vendors.map((v) => v.price), [52, 44, 40]);
+    await call('PATCH', `${W}/suppliers/${b2.id}`, { productIds: [] }, owner);
+    assert.equal((await save({ short: 'x' })).body.vendors.length, 3);
+    got = (await save({ supplierId: b2.id })).body;
+    assert.deepEqual([got.supplierId, got.supplierPrice, got.vendors.length], [b2.id, 44, 3], 'making another vendor main uses their price');
+
+    // The vendors page: products, comparison and orders per vendor.
+    const other = (await call('GET', `${W}/products`, null, owner)).body.find((x) => x.id !== p.id && !x.supplierId);
+    await call('PATCH', `${W}/suppliers/${b3.id}`, { linkProducts: [other.id, p.id] }, owner);
+    const po = (await call('POST', `${W}/purchase-orders`, { supplierName: 'second vendor', items: [{ productId: p.id, itemName: 'x', qty: 10, rate: 44, gstPct: 0, nonGstQty: 10 }] }, owner)).body;
+    assert.equal(po.supplierId, b2.id);
+    assert.deepEqual((await save({ short: 'v' })).body.boughtFrom.map((x) => [x.name, x.times]), [['Second Vendor', 1]], 'only the main vendor and real purchases');
+    await call('PATCH', `${W}/suppliers/${b2.id}`, { name: 'Second Renamed' }, owner);
+    const list = (await call('GET', `${W}/suppliers`, null, owner)).body;
+    const second = list.find((x) => x.id === b2.id);
+    assert.deepEqual([second.poCount, second.poOpen, second.poTotal, second.poToPay], [1, 1, 440, 440], 'orders stay after a rename');
+    const line = second.products.find((x) => x.id === p.id);
+    assert.deepEqual([line.linked, line.main, line.price, line.vendorCount, line.otherBest], [true, true, 44, 3, 52]);
+    assert.equal(list.find((x) => x.id === b3.id).products.length, 2);
+
+    // Clients and sales staff never see any of it.
+    const clean = (o) => ['"vendors"', 'Secret Vendor', 'Third Vendor', 'supplierId'].every((w) => !JSON.stringify(o).includes(w));
+    assert.ok(clean((await call('GET', `/api/products/${p.id}`)).body) && clean((await call('GET', '/api/products')).body));
+    const smail = `sales${runId}@example.com`;
+    await call('POST', `${W}/team`, { name: 'Sam', email: smail, role: 'Sales' }, owner);
+    await call('POST', '/api/auth/register', { name: 'Sam', email: smail, password: 'secret12' });
+    const st = (await call('POST', '/api/auth/login', { email: smail, password: 'secret12' })).body;
+    const sales = (await call('POST', '/api/auth/verify-2fa', { challengeToken: st.challengeToken, code: st.testOtp })).body;
+    assert.equal(sales.user.workspaceRole, 'Sales');
+    assert.ok(clean((await call('GET', `${W}/products`, null, sales.token)).body));
+    assert.ok(clean((await save({ short: 'y', vendors: [] }, sales.token)).body));
+    assert.equal((await save({ short: 'z' })).body.vendors.length, 3, 'sales staff cannot change vendors');
+
+    // Deleting the main vendor hands over to the next one.
+    assert.equal((await call('DELETE', `${W}/suppliers/${b2.id}`, null, owner)).body.unlinked, 1);
+    got = (await save({ short: 'w' })).body;
+    assert.deepEqual([got.supplierId, got.supplierPrice, got.vendors.length], [sup.id, 52, 2]);
+    got = (await save({ vendors: [] })).body;
+    assert.deepEqual([got.supplierId, got.supplierPrice, got.vendors.length], ['', null, 0]);
     for (let i = 0; i < 5; i++) assert.equal((await see('wrong')).status, 403);
     assert.equal((await see('482913')).status, 429, 'locked after five wrong tries');
   });

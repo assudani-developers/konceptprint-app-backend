@@ -28,6 +28,7 @@ import bcrypt from 'bcryptjs';
 import { randomBytes } from 'crypto';
 import { unitPrice } from '../lib/pricing.js';
 import { cleanRule, dealsFor, discountRules, withDeals } from '../lib/deals.js';
+import { vendorsOf, vendorsOut, vendorPatch, vendorLine, linkVendor, unlinkVendor, supplierByName } from '../lib/vendors.js';
 import { withPriceList, catIdsOf, inCategory, normCatIds, cleanPriceLists, isUnlimited, PRICE_LISTS } from '../lib/productCats.js';
 
 const ocrUpload = multer({
@@ -329,7 +330,7 @@ export function buildNewProduct(body, categories = col('categories'), products =
 
 // Extended product specifications: tax, packing, branding, samples, sourcing, internal notes, visibility.
 const BRANDING_DEFAULT = ['Laser engraving', 'UV print', 'Screen print', 'Pad print', 'Embroidery', 'Sublimation', 'DTF print', 'Digital print', 'Embossing', 'Debossing'];
-export function productExtras(b = {}, { canSeeCosts: managers = true } = {}) {
+export function productExtras(b = {}, { canSeeCosts: managers = true, cur } = {}) {
   const out = {};
   const list = (v, n, max) => (Array.isArray(v) ? v : String(v ?? '').split(',')).map((x) => str(x, n)).filter(Boolean).slice(0, max);
   if (b.tags != null) out.tags = list(b.tags, 40, 20);
@@ -366,15 +367,12 @@ export function productExtras(b = {}, { canSeeCosts: managers = true } = {}) {
     out.recipe = b.recipe.slice(0, 20).map((x) => ({ productId: str(x?.productId, 80), qty: Math.max(0, num(x?.qty, 0)) }))
       .filter((x) => x.productId && x.qty > 0);
   }
-  if (managers) {
-    if (b.supplierId != null) out.supplierId = str(b.supplierId, 60);
-    if (b.supplierPrice != null) out.supplierPrice = b.supplierPrice === '' ? null : Math.max(0, num(b.supplierPrice, 0));
-  }
+  if (managers) Object.assign(out, vendorPatch(b, cur));
   return out;
 }
 // What the team sees. Supplier and purchase price only for owners, admins and managers.
 export function workspaceProduct(p, managers) {
-  const { supplierId, supplierPrice, ...rest } = p;
+  const { supplierId, supplierPrice, vendors, ...rest } = p;
   const sup = managers && supplierId ? findById('suppliers', supplierId) : null;
   const gstStock = p.gstStock != null ? Math.max(0, Math.floor(num(p.gstStock, 0))) : Math.max(0, Math.floor(num(p.stock, 0)));
   const nonGstStock = p.nonGstStock != null ? Math.max(0, Math.floor(num(p.nonGstStock, 0))) : 0;
@@ -390,7 +388,7 @@ export function workspaceProduct(p, managers) {
     priceLists: p.priceLists || {},
     publicCatalogue: p.publicCatalogue !== false,
     minQty: [...(p.tiers || [])].sort((a, b) => a.min - b.min)[0]?.min || 1,
-    ...(managers ? { supplierId: supplierId || '', supplierPrice: supplierPrice ?? null, supplierName: sup?.name || '', supplierPhone: sup?.phone || '', boughtFrom: boughtFrom(p) } : {}),
+    ...(managers ? { supplierId: supplierId || '', supplierPrice: supplierPrice ?? null, supplierName: sup?.name || '', supplierPhone: sup?.phone || '', vendors: vendorsOut(p), boughtFrom: boughtFrom(p) } : {}),
   };
 }
 // Every supplier this product came from: the main one, purchase orders and stock-in entries.
@@ -404,7 +402,8 @@ function boughtFrom(p) {
     if (!cur) seen.set(k, { name: n, via, lastAt: at || '', times: 1, ...extra });
     else { cur.times += 1; if (String(at || '') > String(cur.lastAt || '')) { cur.lastAt = at; Object.assign(cur, extra); } }
   };
-  if (p.supplierId) { const s = findById('suppliers', p.supplierId); if (s) add(s.name, 'main', '', { supplierId: s.id, price: p.supplierPrice ?? null }); }
+  const main = vendorsOut(p).find((v) => v.main);
+  if (main) add(main.name, 'main', '', { supplierId: main.supplierId, price: main.price, times: 0 });
   for (const po of col('purchaseOrders')) {
     const line = (po.lines || po.items || []).find((l) => l.productId === p.id);
     if (line) add(po.supplierName || findById('suppliers', po.supplierId)?.name, 'purchase order', po.poDate || po.createdAt, { supplierId: po.supplierId || '', price: line.rate ?? line.unitPrice ?? line.price ?? null, ref: po.number || '' });
@@ -1608,7 +1607,7 @@ r.delete('/categories/:id', (req, res) => {
 
 // ---- Products ----
 r.post('/products', optionalUser, (req, res) => {
-  if (!canSeeCosts(req.staff) && req.body) { delete req.body.supplierId; delete req.body.supplierPrice; }
+  if (!canSeeCosts(req.staff) && req.body) { delete req.body.supplierId; delete req.body.supplierPrice; delete req.body.vendors; }
   const body = { ...(req.body || {}) };
   const newCatName = str(body.newCategoryName, 80);
   if (newCatName) {
@@ -1663,6 +1662,7 @@ r.post('/products', optionalUser, (req, res) => {
   res.status(201).json({ ...withMeta(product, req.user), ...workspaceProduct(product, canSeeCosts(req.staff)) });
 });
 r.post('/products/import', optionalUser, (req, res) => {
+  if (!canSeeCosts(req.staff) && Array.isArray(req.body?.products)) for (const x of req.body.products) if (x) { delete x.supplierId; delete x.supplierPrice; delete x.vendors; }
   const result = buildProductBatch(req.body?.products);
   if (result.error) return res.status(400).json({ error: result.error });
 
@@ -2013,7 +2013,8 @@ r.post('/photo-search/image', optionalUser, (req, res) => {
   });
 });
 
-// ---- Suppliers ----
+// ---- Suppliers (vendors) ----
+const VENDOR_TEXT = [['altPhone', 30], ['mapLink', 500], ['paymentTerms', 200], ['bankDetails', 400]];
 r.get('/suppliers', requireManager, (_req, res) => res.json(col('suppliers').map(supplierOut)));
 r.post('/suppliers', requireManager, (req, res) => {
   const name = str(req.body.name, 140);
@@ -2028,7 +2029,8 @@ r.post('/suppliers', requireManager, (req, res) => {
     email: str(req.body.email, 120),
     address: str(req.body.address, 300),
     notes: str(req.body.notes, 400),
-    leadDays: num(req.body.leadDays, 4),
+    ...Object.fromEntries(VENDOR_TEXT.map(([k, n]) => [k, str(req.body[k], n)])),
+    leadDays: Math.max(0, num(req.body.leadDays, 4)),
     categories: Array.isArray(req.body.categories) ? req.body.categories : [],
     marginPct: num(req.body.marginPct, 25),
   });
@@ -2041,7 +2043,7 @@ r.patch('/suppliers/:id', requireManager, (req, res) => {
   const b = req.body || {};
   const patch = {};
   if (b.name != null) { patch.name = str(b.name, 140); if (!patch.name) return res.status(400).json({ error: 'Supplier name is required' }); }
-  for (const [k, n] of [['contactPerson', 100], ['phone', 30], ['supplies', 240], ['city', 80], ['email', 120], ['address', 300], ['notes', 400]]) if (b[k] != null) patch[k] = str(b[k], n);
+  for (const [k, n] of [['contactPerson', 100], ['phone', 30], ['supplies', 240], ['city', 80], ['email', 120], ['address', 300], ['notes', 400], ...VENDOR_TEXT]) if (b[k] != null) patch[k] = str(b[k], n);
   if (b.gstin != null) patch.gstin = str(b.gstin, 20).toUpperCase();
   if (b.leadDays != null) patch.leadDays = Math.max(0, num(b.leadDays, 4));
   if (b.marginPct != null) patch.marginPct = num(b.marginPct, 25);
@@ -2051,8 +2053,16 @@ r.patch('/suppliers/:id', requireManager, (req, res) => {
   if (Array.isArray(b.productIds)) {
     const want = new Set(b.productIds.map((x) => str(x, 80)));
     for (const prod of col('products')) {
-      if (want.has(prod.id) && prod.supplierId !== cur.id) update('products', prod.id, { supplierId: cur.id });
-      else if (!want.has(prod.id) && prod.supplierId === cur.id) update('products', prod.id, { supplierId: '' });
+      if (want.has(prod.id) && prod.supplierId !== cur.id) update('products', prod.id, vendorPatch({ supplierId: cur.id }, prod));
+      else if (!want.has(prod.id) && prod.supplierId === cur.id) update('products', prod.id, vendorPatch({ supplierId: '' }, prod));
+    }
+  }
+  // Newer apps say only what changed: products to add this vendor to, or take it off.
+  for (const [key, fn] of [['linkProducts', linkVendor], ['unlinkProducts', unlinkVendor]]) {
+    for (const id of new Set((Array.isArray(b[key]) ? b[key] : []).slice(0, 2000).map((x) => str(x, 80)))) {
+      const prod = findById('products', id);
+      const change = prod && fn(prod, cur.id);
+      if (change) update('products', prod.id, change);
     }
   }
   logActivity('Supplier updated', row.name, '', '', staffName(req));
@@ -2062,7 +2072,7 @@ r.delete('/suppliers/:id', requireManager, (req, res) => {
   const cur = findById('suppliers', req.params.id);
   if (!cur) return res.status(404).json({ error: 'Supplier not found' });
   let unlinked = 0;
-  for (const prod of col('products')) if (prod.supplierId === cur.id) { update('products', prod.id, { supplierId: '' }); unlinked++; }
+  for (const prod of col('products')) { const change = unlinkVendor(prod, cur.id); if (change) { update('products', prod.id, change); unlinked++; } }
   remove('suppliers', cur.id);
   logActivity('Supplier deleted', cur.name, `${unlinked} products unlinked`, '', staffName(req));
   res.json({ ok: true, unlinked });
@@ -2070,18 +2080,25 @@ r.delete('/suppliers/:id', requireManager, (req, res) => {
 // A supplier with the products bought from them (main supplier, purchase orders, stock-in).
 function supplierOut(sup) {
   const name = String(sup.name || '').trim().toLowerCase();
-  const ids = new Set(col('products').filter((p) => p.supplierId === sup.id).map((p) => p.id));
-  for (const po of col('purchaseOrders')) if (po.supplierId === sup.id || String(po.supplierName || '').trim().toLowerCase() === name) for (const it of po.items || []) if (it.productId) ids.add(it.productId);
+  const ids = new Set(col('products').filter((p) => vendorsOf(p).some((v) => v.supplierId === sup.id)).map((p) => p.id));
+  const pos = col('purchaseOrders').filter((po) => (findById('suppliers', po.supplierId) ? po.supplierId === sup.id : String(po.supplierName || '').trim().toLowerCase() === name));
+  for (const po of pos) for (const it of po.items || []) if (it.productId) ids.add(it.productId);
   for (const m of col('stockMoves')) if (m.productId && m.type === 'in' && String(m.customer || '').trim().toLowerCase() === name) ids.add(m.productId);
-  const products = [...ids].map((id) => findById('products', id)).filter(Boolean).map((p) => ({ id: p.id, name: p.name, sku: p.sku || '', main: p.supplierId === sup.id, price: p.supplierId === sup.id ? (p.supplierPrice ?? null) : null }));
-  return { ...sup, products, productCount: products.length };
+  const products = [...ids].map((id) => findById('products', id)).filter(Boolean).map((p) => ({ id: p.id, name: p.name, sku: p.sku || '', main: p.supplierId === sup.id, linked: false, price: null, ...(vendorLine(p, sup.id) || {}), ...(vendorLine(p, sup.id) ? { linked: true } : {}) }));
+  const live = pos.map(poOut).filter((po) => po.status !== 'cancelled');
+  const lastAt = live.map((po) => String(po.poDate || po.createdAt || '')).sort().at(-1) || '';
+  return {
+    ...sup, products, productCount: products.length,
+    poCount: live.length, poOpen: live.filter((po) => po.pendingQty > 0 && po.status !== 'closed').length,
+    poTotal: round2(live.reduce((a, po) => a + num(po.amount, 0), 0)), poToPay: round2(live.reduce((a, po) => a + num(po.balanceToPay, 0), 0)), lastPoAt: lastAt,
+  };
 }
 
 // ---- Purchase Orders ----
 r.get('/purchase-orders', requireManager, (_req, res) => res.json(col('purchaseOrders').map(poOut)));
 r.post('/purchase-orders', requireManager, async (req, res, next) => {
   try {
-    const supplier = req.body.supplierId ? findById('suppliers', str(req.body.supplierId, 60)) : null;
+    const supplier = req.body.supplierId ? findById('suppliers', str(req.body.supplierId, 60)) : supplierByName(req.body.supplierName);
     const supplierName = str(req.body.supplierName || supplier?.name, 140);
     if (!supplierName) return res.status(400).json({ error: 'Supplier is required' });
   const items = Array.isArray(req.body.items) ? req.body.items : [];
@@ -2121,7 +2138,7 @@ r.post('/purchase-orders', requireManager, async (req, res, next) => {
   const row = insert('purchaseOrders', {
     number: str(req.body.number || code('PO'), 40),
     taxType: cleanItems.some((x) => x.gstQty > 0) && cleanItems.some((x) => x.nonGstQty > 0) ? 'mixed' : normTaxType(req.body.taxType || (gstAmount > 0 ? 'gst' : 'non_gst')),
-    supplierId: str(req.body.supplierId, 60),
+    supplierId: supplier?.id || str(req.body.supplierId, 60),
     supplierName,
     clientOrderNumber: str(req.body.clientOrderNumber, 40),
     poDate: str(req.body.poDate || new Date().toISOString(), 60),
@@ -2531,7 +2548,7 @@ r.patch('/products/:id', async (req, res) => {
   const p = findById('products', req.params.id);
   if (!p) return res.status(404).json({ error: 'Product not found' });
   const b = req.body || {};
-  const patch = productExtras(b, { canSeeCosts: canSeeCosts(req.staff) });
+  const patch = productExtras(b, { canSeeCosts: canSeeCosts(req.staff), cur: p });
   for (const [k, n] of [['name', 160], ['short', 240], ['description', 3000], ['unitLabel', 20], ['turnaround', 80]]) if (b[k] != null && str(b[k], n)) patch[k] = str(b[k], n);
   if (b.sku != null) {
     const sku = str(b.sku, 60);
@@ -2670,6 +2687,7 @@ r.post('/products/:id/vendor', async (req, res, next) => {
         min: t.min, price: t.price,
         ...(cost != null ? { profit: Math.round((t.price - cost) * 100) / 100, profitPct: t.price > 0 ? Math.round(((t.price - cost) / t.price) * 1000) / 10 : 0 } : {}),
       })),
+      vendors: vendorsOut(p, { full: true }),
       boughtFrom: boughtFrom(p),
     });
   } catch (e) { next(e); }

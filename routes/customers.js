@@ -1,5 +1,6 @@
 // Customers & showcases: every customer with their orders (showcases), each order's stage,
 // progress steps and "what's next", matched to Showkase's rules in lib/showkaseLogic.js.
+import { vendorsOut } from '../lib/vendors.js';
 import { Router } from 'express';
 import { col, findById, insert, update, remove, getSettings, setSettings, code } from '../lib/db.js';
 import { runWithSerializedLock } from '../lib/infra/redisClient.js';
@@ -659,11 +660,12 @@ r.get('/order/:id/sourcing', (req, res) => {
     const p = findById('products', l.productId) || {};
     const sup = p.supplierId ? findById('suppliers', p.supplierId) : null;
     const cost = p.supplierPrice != null ? num(p.supplierPrice) : null;
-    const moq = num(p.supplierMoq ?? sup?.moq, 0);
+    const vendors = vendorsOut(p);
+    const moq = num(vendors.find((v) => v.main)?.moq || p.supplierMoq || sup?.moq, 0);
     return {
       productId: l.productId, name: l.productName, model: p.model || p.sku || '', qty: l.qty, unit: l.unit, gstRate: l.gstRate ?? p.gstRate ?? null,
       supplierId: sup?.id || '', supplierName: sup?.name || '', supplierPhone: sup?.phone || sup?.whatsapp || '',
-      cost, buy: cost != null ? r2(cost * l.qty) : null, marginEach: cost != null ? r2(l.unit - cost) : null,
+      vendors, cost, buy: cost != null ? r2(cost * l.qty) : null, marginEach: cost != null ? r2(l.unit - cost) : null,
       margin: cost != null ? r2((l.unit - cost) * l.qty) : null,
       belowMoq: moq > 0 && l.qty < moq ? `Below their MOQ of ${moq}.` : '',
     };
