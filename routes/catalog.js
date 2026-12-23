@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { col, getSettings, insert, findById, update } from '../lib/db.js';
 import { optionalUser } from '../lib/auth.js';
 import { unitPrice, priceView, round2 } from '../lib/pricing.js';
-import { inCategory, isUnlimited } from '../lib/productCats.js';
+import { categoryTree, underCategory, isUnlimited } from '../lib/productCats.js';
 import { publicVariants } from '../lib/variants.js';
 import { stockOn } from '../lib/stock.js';
 import { findCoupon, checkCoupon, priceLines } from '../lib/commerce.js';
@@ -65,8 +65,8 @@ r.get('/settings', async (_req, res) => {
 r.get('/categories', async (_req, res) => {
   const out = await getOrLoadWithStampedeGuard('api:categories', 60, async () => {
     const products = col('products').filter((p) => p.active);
-    return col('categories').filter((c) => c.active).sort((a, b) => a.order - b.order)
-      .map((c) => ({ ...c, count: products.filter((p) => inCategory(p, c.id)).length }));
+    // Switching a main category off also hides what is under it.
+    return categoryTree().filter((c) => c.shown).map(({ shown, ...c }) => ({ ...c, count: products.filter(underCategory(c.id)).length }));
   });
   res.json(out);
 });
@@ -77,7 +77,7 @@ r.get('/products', async (req, res) => {
     let list = col('products').filter((p) => p.active && (req.user ? true : !isHiddenWhenOut(p)));
     if (category) {
       const cat = col('categories').find((c) => c.slug === category || c.id === category);
-      list = list.filter((p) => inCategory(p, cat?.id));
+      list = list.filter(underCategory(cat?.id));
     }
     if (ids) {
       const set = new Set(String(ids).split(','));

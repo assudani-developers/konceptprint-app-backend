@@ -257,3 +257,13 @@ textarea:focus,.in:focus{border-color:var(--ink)}
   body.printing .dlg-h,body.printing .dlg-f,body.printing .no-print{display:none!important}
   body.printing .dlg-b{overflow:visible}
 }
+
+/* pay by UPI QR */
+.pay{padding:20px 18px 22px;text-align:center;display:flex;flex-direction:column;align-items:center;gap:10px}
+.pay h3{margin:0;font-size:18px}.pay p{margin:0}
+.pay .amt{font-size:32px;font-weight:800;letter-spacing:-.6px}
+.pay .qr{width:min(260px,72vw);aspect-ratio:1;border:1px solid var(--line,#e6e3dc);border-radius:14px;background:#fff}
+.pay .upi{text-decoration:none;width:100%;justify-content:center}
+.pay .link{border:0;background:none;padding:4px;color:var(--brand);font:inherit;font-weight:700;text-decoration:underline;cursor:pointer}
+.pay .done{display:flex;gap:8px;width:100%;margin-top:6px}.pay .done .in{flex:1;min-width:0}.pay .done .b{flex:none}
+@media (hover:hover) and (pointer:fine){.pay .upi{display:none}}

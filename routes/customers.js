@@ -12,6 +12,8 @@ import { cleanTiers, isPriceList } from '../lib/productCats.js';
 import { sentPerLine } from '../lib/stock.js';
 import { moneyText } from '../lib/money.js';
 import { hydrateShowcase } from './showcases.js';
+import { noteLinkToken } from '../lib/notePages.js';
+import { orderMoney, pendingClaim } from '../lib/orderPay.js';
 import {
   orderPipeline, latestOrder, defaultOrderTab, ORDER_STAGES, STAGE_STEPS, last10, isGstin, gstinState, r2,
   allocateOrderPayments, PAYMENT_MODES, invoiceTaxMode, quoteTotals, amountInWords, GST_STATES,
@@ -311,19 +313,16 @@ function billingOut(sc) {
   const h = hydrateShowcase(sc);
   const quote = ['sent', 'approved'].includes(sc.quoteStatus) || sc.quoteSentAt ? num(h.quoteSummary.total) : 0;
   const invoices = orderInvoices(sc).sort((a, b) => ms(a.invoiceDate) - ms(b.invoiceDate));
-  const live = invoices.filter((i) => i.payStatus !== 'cancelled');
-  const tax = live.filter((i) => i.kind === 'tax');
-  const invoiced = r2(tax.reduce((a, i) => a + i.amount, 0));
+  const { invoiced, received, balance } = orderMoney(sc, quote);
   const payments = [...(sc.payments || [])].sort((a, b) => ms(b.date) - ms(a.date));
-  const direct = r2(tax.reduce((a, i) => a + i.receipts.filter((x) => !x.fromOrder).reduce((s, x) => s + num(x.amount), 0), 0));
-  const received = r2(payments.reduce((a, x) => a + num(x.amount), 0) + direct);
-  const base = Math.max(quote, invoiced);
   return {
     quote,
     invoiced,
     notInvoiced: r2(Math.max(0, quote - invoiced)),
     received,
-    balance: r2(Math.max(0, base - received)),
+    balance,
+    nonGst: sc.billType === 'non_gst',
+    pay: h.pay && { ...h.pay, ...(h.pay.qr ? { qr: `${h.pay.qr}&k=${encodeURIComponent(noteLinkToken('pay-qr', sc.id))}` } : {}) },
     advance: r2(Math.max(0, received - invoiced)),
     invoices,
     payments,
@@ -373,6 +372,9 @@ r.get('/order/:id/billing', (req, res) => {
 r.post('/order/:id/payments', (req, res) => {
   const sc = findOrder(req.params.id);
   if (!sc) return res.status(404).json({ error: 'Order not found' });
+  // Two people (or two taps) confirming the client's "I have paid" must not record the money twice.
+  const claim = pendingClaim(sc);
+  if (req.body.claimId && claim?.id !== req.body.claimId) return res.status(409).json({ error: 'This payment was already checked.' });
   const before = billingOut(sc);
   const amount = r2(req.body.amount == null || req.body.amount === '' ? before.balance : num(req.body.amount));
   if (!(amount > 0)) return res.status(400).json({ error: 'Enter the amount received.' });
@@ -381,9 +383,18 @@ r.post('/order/:id/payments', (req, res) => {
     id: code('PAY'), amount, mode, date: str(req.body.date, 10) || todayIso(),
     ref: str(req.body.ref, 80), note: str(req.body.note, 200), by: staffName(req), at: new Date().toISOString(),
   };
-  const updated = update('showcases', sc.id, { payments: [...(sc.payments || []), pay] });
+  const updated = update('showcases', sc.id, { payments: [...(sc.payments || []), pay], ...(claim ? { paymentClaims: closeClaim(sc, claim, 'received', req) } : {}) });
   settleOrder(updated);
   res.json(billingOut(updated));
+});
+
+const closeClaim = (sc, claim, status, req) => (sc.paymentClaims || []).map((c) => (c.id === claim.id ? { ...c, status, by: staffName(req), closedAt: new Date().toISOString() } : c));
+// The money the client says they sent has not come in.
+r.post('/order/:id/payment-claims/:cid/not-received', (req, res) => {
+  const sc = findOrder(req.params.id);
+  const claim = sc && pendingClaim(sc);
+  if (!claim || claim.id !== req.params.cid) return res.status(404).json({ error: 'This payment was already checked.' });
+  res.json(billingOut(update('showcases', sc.id, { paymentClaims: closeClaim(sc, claim, 'not_received', req) })));
 });
 
 r.delete('/order/:id/payments/:pid', (req, res) => {
@@ -415,20 +426,22 @@ r.post('/order/:id/invoices', async (req, res, next) => {
         unitPrice: l.unit, total: l.total, gstRate: l.gstRate ?? p.gstRate ?? null, brandingNote: l.brandingNote || '',
       };
     });
-    const items = editedInvoiceItems(req.body.items, quoteItems);
+    const nonGst = req.body.billType ? req.body.billType === 'non_gst' : sc.billType === 'non_gst';
+    const items = editedInvoiceItems(req.body.items, quoteItems).map((x) => (nonGst ? { ...x, gstRate: 0 } : x));
     const subtotal = r2(items.reduce((a, x) => a + x.total, 0));
     const pick = (k, d) => (req.body[k] === '' || req.body[k] == null ? d : Math.max(0, num(req.body[k], d)));
     const totals = quoteTotals(items.map((x) => ({ amount: x.total, tax_rate: x.gstRate })), {
       discount: pick('discount', num(h.quoteSummary.discount)), charges: pick('charges', num(h.quoteSummary.charges)),
-      defaultRate: num(s.gstRate, 18), mode, taxLabel: s.taxName || 'GST', roundOff: s.roundOff !== false,
+      defaultRate: nonGst ? 0 : num(s.gstRate, 18), mode, taxLabel: s.taxName || 'GST', roundOff: s.roundOff !== false,
     });
+    if (nonGst) totals.taxes = [];
     const invoiceDate = str(req.body.invoiceDate, 10) || todayIso();
     const dueDays = num(s.paymentDueDays, 15);
     const dueDate = str(req.body.dueDate, 10) || new Date(new Date(`${invoiceDate}T00:00:00+05:30`).getTime() + dueDays * dayMs + 5.5 * 36e5).toISOString().slice(0, 10);
     const row = await runWithSerializedLock('invoice-seq', async () => insert('payments', {
-      invoiceNumber: allocateInvoiceNumber(kind === 'proforma' ? 'proforma' : 'gst'),
-      type: kind === 'proforma' ? 'Proforma' : 'Tax Invoice',
-      billingMode: 'gst',
+      invoiceNumber: allocateInvoiceNumber(kind === 'proforma' ? 'proforma' : nonGst ? 'non_gst' : 'gst'),
+      type: kind === 'proforma' ? 'Proforma' : nonGst ? 'Bill (Without GST)' : 'Tax Invoice',
+      billingMode: nonGst ? 'non_gst' : 'gst',
       showcaseId: sc.id,
       orderNumber: sc.number || '',
       clientName: sc.company || sc.clientName,
@@ -448,7 +461,7 @@ r.post('/order/:id/invoices', async (req, res, next) => {
       roundOff: totals.round_off,
       amount: totals.total,
       inWords: indian ? amountInWords(totals.total) : '',
-      gstPct: num(s.gstRate, 18),
+      gstPct: nonGst ? 0 : num(s.gstRate, 18),
       invoiceDate: new Date(`${invoiceDate}T12:00:00+05:30`).toISOString(),
       dueDate: new Date(`${dueDate}T12:00:00+05:30`).toISOString(),
       status: 'active',

@@ -29,11 +29,12 @@ import { randomBytes } from 'crypto';
 import { unitPrice } from '../lib/pricing.js';
 import { cleanRule, dealsFor, discountRules, withDeals } from '../lib/deals.js';
 import { vendorsOf, vendorsOut, vendorPatch, vendorLine, linkVendor, unlinkVendor, supplierByName } from '../lib/vendors.js';
-import { withPriceList, catIdsOf, inCategory, normCatIds, cleanPriceLists, isUnlimited, allPriceLists, cleanCustomLists, isPriceList } from '../lib/productCats.js';
+import { withPriceList, catIdsOf, inCategory, categoryTree, underCategory, cleanParent, normCatIds, cleanPriceLists, isUnlimited, allPriceLists, cleanCustomLists, isPriceList } from '../lib/productCats.js';
 import { publicShowcase } from '../lib/showcaseAccess.js';
 import { stockOn, moveVariants, takeForDispatch, putBack, sentPerLine } from '../lib/stock.js';
 import { variantById, variantUnit } from '../lib/variants.js';
 import { isLimited } from '../lib/roles.js';
+import { isUpiId } from '../lib/orderPay.js';
 import { allFiles, keepBuffer, linkProducts } from '../lib/files.js';
 import { drivePhotos } from '../lib/drivePhotos.js';
 import { insights } from '../lib/insights.js';
@@ -135,7 +136,17 @@ function buildReports(fy = '') {
   const pipelineVal = showcases.filter((s) => s.quoteStatus !== 'approved').reduce((s, x) => s + quoteTotal(x), 0)
     + leads.filter((l) => l.stage !== 'lost').reduce((s, l) => s + num(l.value, 0), 0);
   const poSpend = pos.reduce((s, p) => s + num(p.amount, 0), 0);
-  const collected = payments.filter((p) => p.status === 'paid' || p.payStatus === 'paid').reduce((s, p) => s + num(p.amount, 0), 0)
+  // Money in: what each invoice received itself, plus payments taken on the order (advances and QR
+  // payments). Order payments are mirrored into invoices as `fromOrder`, so those copies are skipped.
+  const sumOf = (rows) => rows.reduce((s, x) => s + num(x.amount, 0), 0);
+  const collected = payments.filter((p) => p.status !== 'cancelled').reduce((s, p) => {
+    const got = Array.isArray(p.receipts) ? p.receipts : [];
+    const mirrored = sumOf(got.filter((x) => x.fromOrder));
+    const own = sumOf(got.filter((x) => !x.fromOrder));
+    const paid = p.status === 'paid' || p.payStatus === 'paid';
+    return s + (paid ? Math.max(own, num(p.amount, 0) - mirrored) : own);
+  }, 0)
+    + col('showcases').reduce((s, x) => s + sumOf((x.payments || []).filter((y) => inFyRange(y.date || y.at || x.createdAt, bounds))), 0)
     + orders.filter((o) => o.paymentStatus === 'paid').reduce((s, o) => s + num(o.total, 0), 0);
 
   // Aggregation by Client, Product, Brand for Reports tabs (Sales, Brands, Products & stock, Clients, Samples lost)
@@ -477,6 +488,9 @@ function settingsPayload(s) {
     brandingMethods: Array.isArray(s.brandingMethods) ? s.brandingMethods : [],
     bankDetails: s.bankDetails || '',
     upiId: s.upiId || '',
+    upiName: s.upiName || '',
+    upiIdNonGst: s.upiIdNonGst || '',
+    upiNameNonGst: s.upiNameNonGst || '',
     paymentDueDays: s.paymentDueDays ?? 15,
     invoiceTerms: s.invoiceTerms || '',
     gstBillPrefix: s.gstBillPrefix || 'GST-',
@@ -497,9 +511,10 @@ function settingsPayload(s) {
 
 function categoriesWithCounts() {
   const products = col('products');
-  return col('categories').map((c) => ({
+  return categoryTree().map(({ shown, ...c }) => ({
     ...c,
     itemCount: products.filter((p) => inCategory(p, c.id)).length,
+    totalCount: products.filter(underCategory(c.id)).length, // with its sub-categories
   }));
 }
 
@@ -1546,7 +1561,10 @@ r.post('/categories', (req, res) => {
   const name = str(req.body.name, 100);
   if (!name) return res.status(400).json({ error: 'Category name is required' });
   const cats = col('categories');
-  const sameName = cats.find((c) => String(c.name || '').trim().toLowerCase() === name.toLowerCase());
+  const under = cleanParent(req.body.parentId);
+  if (under.error) return res.status(400).json({ error: under.error });
+  // The same name is fine under another main category ("Steel" in Bottles and in Mugs).
+  const sameName = cats.find((c) => String(c.name || '').trim().toLowerCase() === name.toLowerCase() && (c.parentId || '') === under.parentId);
   if (sameName) {
     // A hidden (switched off) category with this name comes back instead of failing.
     if (sameName.active === false) {
@@ -1563,6 +1581,7 @@ r.post('/categories', (req, res) => {
   const row = insert('categories', {
     name,
     slug,
+    parentId: under.parentId,
     blurb: str(req.body.blurb, 200),
     image: str(req.body.image, 300),
     active: true,
@@ -1583,7 +1602,15 @@ r.patch('/categories/:id', (req, res) => {
   if (req.body.name != null) {
     patch.name = str(req.body.name, 100);
     if (!patch.name) return res.status(400).json({ error: 'Category name is required' });
-    if (col('categories').some((c) => c.id !== cur.id && String(c.name || '').toLowerCase() === patch.name.toLowerCase())) return res.status(409).json({ error: 'Another category has this name' });
+  }
+  if (req.body.parentId != null) {
+    const under = cleanParent(req.body.parentId, cur.id);
+    if (under.error) return res.status(400).json({ error: under.error });
+    patch.parentId = under.parentId;
+  }
+  if (patch.name != null || patch.parentId != null) {
+    const [n, p] = [String(patch.name ?? cur.name).toLowerCase(), patch.parentId ?? (cur.parentId || '')];
+    if (col('categories').some((c) => c.id !== cur.id && String(c.name || '').toLowerCase() === n && (c.parentId || '') === p)) return res.status(409).json({ error: 'Another category has this name' });
   }
   if (req.body.blurb != null) patch.blurb = str(req.body.blurb, 200);
   if (req.body.image != null) patch.image = str(req.body.image, 300);
@@ -1637,6 +1664,8 @@ r.delete('/categories/:id', (req, res) => {
     if (!rest.length && target) rest = [target.id];
     update('products', p.id, { categoryIds: rest, categoryId: rest[0] || '' });
   }
+  // Its sub-categories stay, one step up.
+  for (const c of col('categories').filter((x) => x.parentId === cat.id)) update('categories', c.id, { parentId: cat.parentId || '' });
   logActivity('Category deleted', cat.name, `${inside.length} products updated`, '', staffName(req));
   res.json({ ok: remove('categories', cat.id), moved: onlyHere.length });
 });
@@ -1991,7 +2020,7 @@ r.post('/photo-search', optionalUser, (req, res) => {
   const maxPrice = num(req.body.maxPrice, 0);
   let products = col('products').filter((p) => p.active !== false).map((p) => withMeta(p, req.user));
   if (categoryId) {
-    products = products.filter((p) => p.categoryId === categoryId);
+    products = products.filter(underCategory(categoryId));
   }
   if (maxPrice > 0) {
     products = products.filter((p) => num(p.lowestUnit, 0) <= maxPrice);
@@ -2056,7 +2085,7 @@ r.post('/photo-search/image', optionalUser, (req, res) => {
     const categoryId = str(req.body?.categoryId ?? req.query.categoryId, 60);
     const maxPrice = num(req.body?.maxPrice ?? req.query.maxPrice, 0);
     let products = col('products').filter((p) => p.active !== false).map((p) => withMeta(p, req.user));
-    if (categoryId) products = products.filter((p) => p.categoryId === categoryId);
+    if (categoryId) products = products.filter(underCategory(categoryId));
     if (maxPrice > 0) products = products.filter((p) => num(p.lowestUnit, 0) <= maxPrice);
     const ext = (path.extname(req.file.originalname || '').toLowerCase().match(/^\.(jpe?g|png|webp)$/) || ['.jpg'])[0];
     const tmp = path.join(os.tmpdir(), `kp-photo-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${ext}`);
@@ -2462,7 +2491,7 @@ r.patch('/team/:id', ownerOrAdmin, (req, res) => {
 // ---- Workspace Settings (all tabs + Retail ON/OFF) ----
 r.put('/settings', ownerOrAdmin, (req, res) => {
   const patch = {};
-  const strKeys = ['workspaceName', 'workspaceInitials', 'brandColor', 'logoUrl', 'publicWebUrl', 'storeName', 'contactPerson', 'whatsapp', 'email', 'gstin', 'address', 'country', 'currency', 'numberStyle', 'taxLabel', 'taxName', 'quoteTerms', 'bankDetails', 'upiId', 'invoiceTerms', 'gstBillPrefix', 'nonGstBillPrefix', 'smtpHost', 'smtpUser', 'smtpFrom'];
+  const strKeys = ['workspaceName', 'workspaceInitials', 'brandColor', 'logoUrl', 'publicWebUrl', 'storeName', 'contactPerson', 'whatsapp', 'email', 'gstin', 'address', 'country', 'currency', 'numberStyle', 'taxLabel', 'taxName', 'quoteTerms', 'bankDetails', 'upiId', 'upiName', 'upiIdNonGst', 'upiNameNonGst', 'invoiceTerms', 'gstBillPrefix', 'nonGstBillPrefix', 'smtpHost', 'smtpUser', 'smtpFrom'];
   for (const k of strKeys) {
     if (req.body[k] != null) patch[k] = str(req.body[k], k === 'quoteTerms' || k === 'bankDetails' || k === 'invoiceTerms' ? 1200 : 200);
   }
@@ -2484,6 +2513,14 @@ r.put('/settings', ownerOrAdmin, (req, res) => {
   if (Array.isArray(req.body.customPriceLists)) patch.customPriceLists = cleanCustomLists(req.body.customPriceLists);
   if (Array.isArray(req.body.variantOptions)) patch.variantOptions = req.body.variantOptions.slice(0, 20);
   if (Array.isArray(req.body.brandingMethods)) patch.brandingMethods = req.body.brandingMethods.map((x) => str(x, 60)).filter(Boolean).slice(0, 30);
+
+  // Client money goes to these, so a wrong one is refused and every change is written down.
+  const had = getSettings();
+  for (const [k, what] of [['upiId', 'GST'], ['upiIdNonGst', 'without GST']]) {
+    if (patch[k] == null || patch[k] === (had[k] || '')) continue;
+    if (patch[k] && !isUpiId(patch[k])) return res.status(400).json({ error: `The UPI ID (${what}) doesn't look right. It should be like name@bank.` });
+    logActivity('UPI ID changed', `${what}: ${patch[k] || 'removed'}`, '', '', staffName(req));
+  }
 
   const s = setSettings(patch);
   res.json(settingsPayload(s));
@@ -2639,7 +2676,7 @@ r.get('/products', (req, res) => {
   if (q) list = list.filter((p) => `${p.name} ${p.sku} ${p.model || ''} ${(p.tags || []).join(' ')} ${(p.replyCodes || []).join(' ')}`.toLowerCase().includes(q));
   if (req.query.status === 'active') list = list.filter((p) => p.active !== false);
   if (req.query.status === 'inactive') list = list.filter((p) => p.active === false);
-  if (req.query.categoryId) list = list.filter((p) => inCategory(p, req.query.categoryId));
+  if (req.query.categoryId) list = list.filter(underCategory(str(req.query.categoryId, 80)));
   for (const k of ['model', 'size', 'material', 'weight', 'packaging']) {
     const want = str(req.query[k], 80).toLowerCase();
     if (want) list = list.filter((p) => `${p[k] || ''} ${k === 'size' ? (p.sizes || []).join(' ') : ''}`.toLowerCase().includes(want));

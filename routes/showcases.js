@@ -20,6 +20,7 @@ import { quoteTotals, gstMode, quoteExpired, amountInWords, DEFAULT_QUOTE_TERMS,
 import { rateLimit } from '../lib/rateLimit.js';
 import { emitRealtime } from '../lib/infra/realtime.js';
 import { invoiceHtml } from '../lib/invoicePage.js';
+import { orderPay, qrPng, pendingClaim, orderMoney } from '../lib/orderPay.js';
 
 const mockupMemUpload = multer({
   storage: multer.memoryStorage(),
@@ -134,17 +135,19 @@ export function hydrateShowcase(sc, user) {
   // Split CGST + SGST / IGST when the setting is on (or the quote overrides it).
   const split = sc.taxMode ? sc.taxMode !== 'single' : settings.cgstSgst !== false;
   const mode = !split ? 'single' : (sc.taxMode && sc.taxMode !== 'auto' ? sc.taxMode : gstMode(indian, settings.gstin, sc.clientGstin));
+  const nonGst = sc.billType === 'non_gst'; // a bill without GST: no tax is added
   const totals = quoteTotals(
-    shortlist.map((x) => ({ amount: x.total, tax_rate: x.gstRate ?? null })),
+    shortlist.map((x) => ({ amount: x.total, tax_rate: nonGst ? 0 : x.gstRate ?? null })),
     {
       discount: round2((subtotal * discountPct) / 100) + Math.max(0, Number(sc.discountAmount) || 0),
       charges: Math.max(0, Number(sc.charges) || 0),
-      defaultRate: gstRate,
+      defaultRate: nonGst ? 0 : gstRate,
       mode,
       taxLabel: settings.taxName || 'GST',
       roundOff: settings.roundOff !== false,
     },
   );
+  if (nonGst) totals.taxes = [];
   const { discount, gst, total } = totals;
 
   return {
@@ -155,7 +158,8 @@ export function hydrateShowcase(sc, user) {
       subtotal,
       discountPct,
       discount,
-      gstRate,
+      gstRate: nonGst ? 0 : gstRate,
+      nonGst,
       gst,
       total,
       itemCount: shortlist.length,
@@ -182,6 +186,7 @@ export function hydrateShowcase(sc, user) {
       return { address: c?.address || sc.address || '', state: c?.state || '', gstin: sc.clientGstin || c?.gstin || '' };
     })(),
     quoteExpired: quoteExpired(sc.quoteValidUntil),
+    pay: orderPay(sc, total),
   };
 }
 
@@ -232,7 +237,7 @@ function broadcastShowcaseUpdate(sc, hydrated) {
 
 const findShowcase = (req) => col('showcases').find((x) => x.slug === req.params.slug || x.id === req.params.slug);
 const CLOSED = { error: 'This showcase has been closed.' };
-const viewFor = (staff, h) => (isLimited(staff) ? hideFor(staff, h) : staff ? { ...h, invoiceUrl: `/api/showcases/${encodeURIComponent(h.slug)}/invoice?t=${encodeURIComponent(noteLinkToken('order-invoice', h.id))}` } : publicShowcase(h));
+const viewFor = (staff, h) => (isLimited(staff) ? hideFor(staff, h) : staff ? { ...h, ...(h.pay?.qr ? { pay: { ...h.pay, qr: `${h.pay.qr}&k=${encodeURIComponent(noteLinkToken('pay-qr', h.id))}` } } : {}), invoiceUrl: `/api/showcases/${encodeURIComponent(h.slug)}/invoice?t=${encodeURIComponent(noteLinkToken('order-invoice', h.id))}` } : publicShowcase(h));
 
 r.get('/:slug/live', async (req, res) => {
   const sc = findShowcase(req);
@@ -269,7 +274,7 @@ r.get('/:slug/invoice', async (req, res) => {
     id: sc.id,
     invoiceNumber: sc.number || 'QUOTE',
     kind: 'proforma',
-    billingMode: sc.taxMode === 'non_gst' ? 'non_gst' : 'gst',
+    billingMode: sc.billType === 'non_gst' || sc.taxMode === 'non_gst' ? 'non_gst' : 'gst',
     clientName: sc.company || sc.clientName,
     clientGstin: sc.clientGstin || '',
     orderNumber: sc.number || '',
@@ -290,6 +295,17 @@ r.get('/:slug/invoice', async (req, res) => {
   };
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   return res.send(invoiceHtml(fallbackInv, getSettings()));
+});
+
+// The QR for exactly what is still to pay on a confirmed order.
+r.get('/:slug/pay-qr.png', async (req, res, next) => {
+  try {
+    const sc = findShowcase(req);
+    if (!sc || (sc.linkClosed && !checkNoteToken(req.query.k, 'pay-qr', sc.id))) return res.status(sc ? 410 : 404).end();
+    const pay = hydrateShowcase(sc, null).pay;
+    if (!pay?.link) return res.status(404).end();
+    res.set('Cache-Control', 'no-store').type('png').send(await qrPng(pay.link));
+  } catch (err) { next(err); }
 });
 
 r.get('/:slug', async (req, res) => {
@@ -425,7 +441,7 @@ r.patch('/:slug', async (req, res) => {
     if (byKey.size) broadcastShowcaseUpdate(upd, out);
     return res.json(viewFor(staff, out));
   }
-  const b = staff ? raw : Object.fromEntries(Object.entries(raw).filter(([k]) => ['shortlist', 'quoteStatus', 'approvedBy', 'poNumber', 'submitShortlist', 'clientMessage', 'approvalNote', 'approvalFiles', 'notForUs', 'seenIds', 'mockupDecision', 'clientRequest', 'clientLogoUpload', 'addSeconds'].includes(k)));
+  const b = staff ? raw : Object.fromEntries(Object.entries(raw).filter(([k]) => ['shortlist', 'quoteStatus', 'approvedBy', 'poNumber', 'submitShortlist', 'clientMessage', 'approvalNote', 'approvalFiles', 'notForUs', 'seenIds', 'mockupDecision', 'clientRequest', 'clientLogoUpload', 'addSeconds', 'paymentClaim'].includes(k)));
   if (!staff && sc.linkClosed) return res.status(410).json({ error: 'This showcase has been closed.' });
   // While a quote is open the client's shortlist is locked.
   if (!staff && Array.isArray(b.shortlist) && ['sent', 'approved'].includes(sc.quoteStatus)) delete b.shortlist;
@@ -445,6 +461,11 @@ r.patch('/:slug', async (req, res) => {
       if (!q.shortlist.length) return no('There is nothing in this quote yet.');
       if (q.quoteSummary.zeroPriced.length) return no(`The price of ${q.quoteSummary.zeroPriced[0]} is not set yet. Please contact us.`);
     }
+  }
+  // The client asks for a quote: sizes and colours together still have to reach the product's minimum.
+  if (!staff && b.submitShortlist === true) {
+    const low = hydrateShowcase(sc, null).shortlist.find((l) => l.belowMin);
+    if (low) return res.status(409).json({ error: `Minimum for ${low.baseProductName} is ${low.minQty} ${low.unitLabel}. Please add more.` });
   }
   const patch = {};
   for (const k of ['title', 'clientName', 'company', 'phone', 'email', 'budgetLabel', 'notes', 'poNumber', 'approvedBy', 'clientMessage', 'approvalNote', 'chargesLabel', 'quoteTerms', 'customerId', 'deadline']) {
@@ -503,6 +524,15 @@ r.patch('/:slug', async (req, res) => {
       if (files.length) patch.approvalFiles = [...(sc.approvalFiles || []), ...files.map((f) => ({ ...f, at }))].slice(-20);
     }
   }
+  // "I have paid": the team checks their account and records it. Nothing is marked paid on the client's word.
+  if (!staff && b.paymentClaim && typeof b.paymentClaim === 'object') {
+    const pay = hydrateShowcase(sc, null).pay;
+    if (!pay?.link) return res.status(409).json({ error: 'There is nothing to pay on this order right now.' });
+    const old = pendingClaim(sc);
+    const claim = { id: old?.id || code('PC'), amount: pay.balance, ref: s(b.paymentClaim.ref, 40).replace(/[^\w-]/g, ''), nonGst: pay.nonGst, at: new Date().toISOString(), status: 'pending' };
+    patch.paymentClaims = [claim, ...(sc.paymentClaims || []).filter((c) => c.id !== claim.id)].slice(0, 20);
+    if (!old) insert('activities', { action: 'Client says they have paid', item: moneyText(claim.amount), ref: sc.number, customer: sc.company || sc.clientName, by: sc.approvedBy || sc.clientName || 'Client', at: claim.at });
+  }
   // Files the client attaches when approving (their PO, final artwork…): only our own uploads.
   if (Array.isArray(b.approvalFiles)) {
     const given = b.approvalFiles
@@ -544,6 +574,12 @@ r.patch('/:slug', async (req, res) => {
   }
   if ('charges' in b) patch.charges = Math.max(0, Number(b.charges) || 0);
   if ('discountAmount' in b) patch.discountAmount = Math.max(0, Number(b.discountAmount) || 0);
+  if (staff && ['gst', 'non_gst'].includes(b.billType) && b.billType !== (sc.billType || 'gst')) {
+    // Once money or a bill exists, switching would mix the two accounts.
+    const money = orderMoney(sc, 0);
+    if (money.received > 0 || money.invoiced > 0 || pendingClaim(sc)) return res.status(409).json({ error: "GST can't be changed now: this order already has a payment or an invoice." });
+    patch.billType = b.billType;
+  }
   if (['auto', 'single', 'cgst_sgst', 'igst'].includes(b.taxMode)) patch.taxMode = b.taxMode === 'auto' ? '' : b.taxMode;
   if (staff && typeof b.cancelled === 'boolean') patch.cancelled = b.cancelled;
   if (staff && typeof b.mockupsOff === 'boolean') patch.mockupsOff = b.mockupsOff;

@@ -145,7 +145,8 @@ function setQty(key, qty) {
   clearTimeout(qtyTimer);
   qtyTimer = setTimeout(() => patch({ shortlist: (sc.shortlist || []).map((x) => (keyOf(x) === key ? { ...x, qty: q } : x)) }), 600);
 }
-function bump(key, d) { const l = byKey(key); if (l) setQty(key, (Number(l.qty) || 0) + d * Math.max(1, l.minQty >= 50 ? 10 : 1)); }
+// + and − move by one pack (the product's minimum); any number above the minimum can still be typed.
+function bump(key, d) { const l = byKey(key); if (l) setQty(key, (Number(l.qty) || 0) + d * (l.variantId ? 1 : Math.max(1, l.minQty || 1))); }
 function setVariant(pid, name, value) {
   const l = lineOf(pid); if (!l || locked()) return;
   patch({ shortlist: (sc.shortlist || []).map((x) => (x.productId === pid ? { ...x, selections: { ...(x.selections || {}), [name]: value } } : x)) });
@@ -174,11 +175,13 @@ function renderHead() {
 function banner(tone, icon, title, text, action, fn) {
   return '<div class="banner ' + tone + '"><span class="ic">' + icon + '</span><div class="tx"><b>' + title + '</b><p>' + text + '</p></div>' + (action ? '<button class="act" onclick="' + fn + '">' + action + '</button>' : '') + '</div>';
 }
+const taxNote = (sep) => ((sc.quoteSummary || {}).nonGst ? '' : sep + 'incl. ' + esc(taxName));
+const toPay = () => approved() && !!(sc.pay && sc.pay.qr);
 function renderBanners() {
   const s = sc.quoteSummary || {};
   const out = [];
   if (quoteOpen()) {
-    out.push(banner('brand', I.file, 'Your quote is ready · ' + money(s.total) + ' incl. ' + esc(taxName),
+    out.push(banner('brand', I.file, 'Your quote is ready · ' + money(s.total) + taxNote(' '),
       sc.quoteExpired ? 'This quote has expired — open it to ask for a fresh one.' : 'Review and approve it here' + (sc.quoteValidUntil ? ' · valid till ' + day(sc.quoteValidUntil) : '') + '. Your shortlist is locked while the quote is open.',
       sc.quoteExpired ? 'Open quote' : 'Review & approve', 'openQuote()'));
   }
@@ -190,6 +193,11 @@ function renderBanners() {
       'Approved' + (sc.approvedBy ? ' by ' + esc(sc.approvedBy) : '') + (sc.approvedAt ? ' on ' + day(sc.approvedAt) : '') + '. ' + esc(V.name) + ' will keep you posted on production and delivery.' + invBtn,
       'View order', 'openQuote()'));
   }
+  if (toPay()) {
+    out.push(sc.pay.claim
+      ? banner('plain', I.ccheck, 'Payment sent · we are checking it', 'You told us you paid ' + money(sc.pay.claim.amount) + '. ' + esc(V.name) + ' will confirm it here.', 'View', 'openPay()')
+      : banner('brand', I.file, 'Pay ' + money(sc.pay.balance), 'Scan the QR with any UPI app. The amount is filled in for you.', 'Show QR', 'openPay()'));
+  } else if (approved() && sc.pay && !sc.pay.balance && sc.pay.received > 0) out.push(banner('green', I.ccheck, 'Payment received · ' + money(sc.pay.received), 'Thank you! Nothing is left to pay.', '', ''));
   if (ALLOW_CLIENT_LOGO) {
     const uploadedLogos = (sc.clientLogos || []).length;
     const logoSub = uploadedLogos
@@ -316,7 +324,7 @@ function renderBar() {
   const lines = sc.shortlist || [];
   let html = '';
   if (locked()) {
-    html = '<div class="tx"><b class="num">' + (approved() ? 'Order confirmed' : 'Quote ready') + ' · ' + money(s.total) + '</b><span>' + lines.length + ' line' + (lines.length === 1 ? '' : 's') + ' · incl. ' + esc(taxName) + '</span></div><button onclick="openQuote()">' + (approved() ? 'View order' : 'Review quote') + '</button>';
+    html = '<div class="tx"><b class="num">' + (approved() ? 'Order confirmed' : 'Quote ready') + ' · ' + money(s.total) + '</b><span>' + lines.length + ' line' + (lines.length === 1 ? '' : 's') + taxNote(' · ') + '</span></div>' + (toPay() && !sc.pay.claim ? '<button onclick="openPay()">Pay ' + money(sc.pay.balance) + '</button>' : '<button onclick="openQuote()">' + (approved() ? 'View order' : 'Review quote') + '</button>');
   } else if (lines.length) {
     const pcs = lines.reduce((a, l) => a + (Number(l.qty) || 0), 0);
     html = '<div class="tx"><b>' + lines.length + ' shortlisted · ' + pcs.toLocaleString('en-IN') + ' pcs</b><span class="num">' + money(s.subtotal) + ' + ' + esc(taxName) + ' · ' + money(s.total) + '</span></div><button onclick="openSheet()">Review & send</button>';
@@ -469,7 +477,7 @@ let quoteMode = '';
 function renderQuoteFoot() {
   const f = $('quoteFoot');
   if (approved()) {
-    f.innerHTML = '<div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap"><div style="flex:1;min-width:200px"><b>Send your PO or logo</b><div class="muted" style="font-size:12.5px">PO, logo or artwork · PDF, JPG, PNG, AI, CDR, EPS, SVG or ZIP · up to 10 MB each</div></div>'
+    f.innerHTML = (toPay() && !sc.pay.claim ? '<button class="b ok" style="width:100%;margin-bottom:12px" onclick="openPay()">Pay ' + money(sc.pay.balance) + ' by UPI</button>' : '') + '<div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap"><div style="flex:1;min-width:200px"><b>Send your PO or logo</b><div class="muted" style="font-size:12.5px">PO, logo or artwork · PDF, JPG, PNG, AI, CDR, EPS, SVG or ZIP · up to 10 MB each</div></div>'
       + '<label class="b" style="cursor:pointer">' + I.clip + ' Attach files<input type="file" multiple hidden accept=".pdf,.png,.jpg,.jpeg,.webp,.zip,.ai,.cdr,.eps,.psd,.svg" onchange="sendFiles(this)"></label></div>';
     return;
   }
@@ -492,8 +500,37 @@ async function approveQuote() {
     const files = [...(sc.approvalFiles || [])];
     for (const f of [...($('apfiles').files || [])].slice(0, 5)) files.push(await upload(f));
     const ok = await patch({ quoteStatus: 'approved', poNumber: $('po').value.trim(), approvedBy: name, approvalNote: $('apNote').value.trim(), approvalFiles: files }, 'Quote approved — thank you!');
-    if (ok) renderQuote();
+    if (ok) { renderQuote(); if (toPay()) openPay(); }
   } catch (e) { toast(e.message); } finally { if ($('apBtn')) { btn.disabled = false; } }
+}
+// ---------- pay by UPI QR ----------
+let payAgain = false; // show the QR again after "I have paid"
+function openPay() { payAgain = false; renderPay(); $('payBack').classList.add('open'); }
+function closePay() { $('payBack').classList.remove('open'); }
+let paySig = '';
+function renderPay() {
+  const p = sc.pay || {};
+  // Redraw only when something changed, so a half-typed reference isn't lost.
+  const sig = JSON.stringify([p.balance, p.link, p.claim, payAgain]);
+  if (sig === paySig && $('payBody').innerHTML) return;
+  paySig = sig;
+  if (!toPay()) { $('payBody').innerHTML = '<div class="pay"><h3>' + (p.balance ? 'Payment is not open right now' : 'Payment received') + '</h3><p class="muted">' + (p.balance ? 'Please contact ' + esc(V.name) + '.' : 'Thank you! Nothing is left to pay.') + '</p></div>'; return; }
+  if (p.claim && !payAgain) {
+    $('payBody').innerHTML = '<div class="pay"><h3>We are checking your payment</h3><p class="muted">You told us you paid <b>' + money(p.claim.amount) + '</b>' + (p.claim.ref ? ' (ref ' + esc(p.claim.ref) + ')' : '') + '. ' + esc(V.name) + ' will confirm it here.</p><button class="b" onclick="payAgain=true;renderPay()">Show the QR again</button></div>';
+    return;
+  }
+  $('payBody').innerHTML = '<div class="pay"><small class="muted">Order ' + esc(sc.number || '') + '</small><div class="amt num">' + money(p.balance) + '</div>'
+    + (p.received ? '<div class="muted">' + money(p.received) + ' already received</div>' : '')
+    + '<img class="qr" src="' + esc(ORIGIN + p.qr) + '" alt="UPI QR to pay ' + esc(money(p.balance)) + '">'
+    + '<p>Scan with any UPI app. The amount is filled in for you.</p>'
+    + '<a class="b brand upi" href="' + esc(p.link) + '">Pay with a UPI app on this phone</a>'
+    + '<div class="muted" style="font-size:12.5px">Paying to <b>' + esc(p.payee) + '</b> · ' + esc(p.upiId) + ' <button class="link" onclick="copyText(\'' + esc(p.upiId) + '\',\'UPI ID copied\')">Copy</button></div>'
+    + '<div class="done"><input class="in" id="payRef" inputmode="numeric" maxlength="40" placeholder="UPI reference number (optional)"><button class="b ok" id="paidBtn" onclick="sayPaid()">I have paid</button></div>'
+    + '<p class="muted" style="font-size:12.5px">Tap “I have paid” only after your UPI app shows success.</p></div>';
+}
+async function sayPaid() {
+  const btn = $('paidBtn'); btn.disabled = true;
+  if (await patch({ paymentClaim: { ref: ($('payRef').value || '').trim() } }, 'Thank you! We will confirm your payment.')) { payAgain = false; renderPay(); } else if ($('paidBtn')) $('paidBtn').disabled = false;
 }
 async function askChanges() {
   const m = ($('chgMsg').value || '').trim();
@@ -537,6 +574,7 @@ function render() {
   renderHead(); renderBanners(); renderTools(); renderGrid(); renderBar();
   if (ui.open && $('productBack').classList.contains('open')) renderProduct();
   if ($('quoteBack').classList.contains('open')) renderQuote();
+  if ($('payBack').classList.contains('open')) renderPay();
   if ($('mockBack').classList.contains('open')) renderMockups();
   if ($('sheetBack').classList.contains('open')) {
     if (ui.sheetMode === 'upload') renderUploadSheet();
@@ -544,7 +582,7 @@ function render() {
     else closeSheet();
   }
 }
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeProduct(); closeSheet(); closeQuote(); closeMockups(); if (typeof closeEditor === 'function') closeEditor(); } });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeProduct(); closeSheet(); closeQuote(); closePay(); closeMockups(); if (typeof closeEditor === 'function') closeEditor(); } });
 document.querySelectorAll('.back').forEach((b) => b.addEventListener('click', (e) => { if (e.target === b) { b.classList.remove('open'); if (b.id === 'productBack') closeProduct(); } }));
 render();
 const m = location.hash.match(/^#p=([\w-]+)/);
@@ -763,7 +801,7 @@ async function refreshLiveShowcase() {
     if (!r.ok) return;
     const d = await r.json();
     if (!d?.showcase) return;
-    const sig = JSON.stringify([d.showcase.updatedAt, d.showcase.quoteStatus, d.showcase.quoteVersion, d.showcase.discountPct, d.showcase.discountAmount, d.showcase.charges, d.showcase.productIds, d.showcase.customPrices, d.invoices]);
+    const sig = JSON.stringify([d.showcase.updatedAt, d.showcase.quoteStatus, d.showcase.quoteVersion, d.showcase.discountPct, d.showcase.discountAmount, d.showcase.charges, d.showcase.productIds, d.showcase.customPrices, d.showcase.pay, d.invoices]);
     if (sig !== _lastSyncSig) {
       _lastSyncSig = sig;
       sc = d.showcase;
