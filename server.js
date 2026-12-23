@@ -1,3 +1,4 @@
+import { createMediaRouter } from './lib/media.js';
 import http from 'http';
 import fs from 'fs';
 import path from 'path';
@@ -112,6 +113,7 @@ if (fs.existsSync(SHARED_UPLOADS)) {
   app.use('/uploads', express.static(SHARED_UPLOADS, staticOpts));
 }
 
+app.use(createMediaRouter());
 app.get('/', (_req, res) => res.json({ service: 'FlowKase Studio API', health: '/api/health' }));
 app.get('/showcase/:slug', renderShowcasePage);
 app.get('/board/:slug', renderShowcasePage);

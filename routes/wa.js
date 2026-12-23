@@ -5,6 +5,8 @@ import { col, findById, insert, update, remove, getRoot, patchRoot, getSettings 
 import { emitRealtime } from '../lib/infra/realtime.js';
 import { waWeb, cleanPhone } from '../services/waWebClient.js';
 import { runAssistantCommand } from '../lib/waAssistant.js';
+import { assistantOn, clientStep, isTeamCommand, replyForCode, staffMessage, teamMemberFor } from '../lib/clientAssistant.js';
+import { keepBuffer } from '../lib/files.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UPLOADS_ROOT = path.join(__dirname, '..', 'uploads');
@@ -59,6 +61,9 @@ function waConfig() {
     businessNumber: cur.businessNumber || waWeb.getStatus().phone || '',
     welcomeReply,
     triggers: Array.isArray(cur.triggers) ? cur.triggers : [],
+    clientAssistant: cur.clientAssistant !== false,
+    teamCommands: cur.teamCommands !== false,
+    alertNumber: cur.alertNumber || '',
   };
 }
 
@@ -108,70 +113,85 @@ function findOrCreateContact(phoneRaw, nameFallback = '') {
   return contact;
 }
 
-async function runAutoReply(contact, inboundText, originBase = '') {
-  const cfg = waConfig();
-  if (!cfg.enabled) return null;
-  const txt = String(inboundText || '').toLowerCase();
-  const triggers = (cfg.triggers || []).filter((t) => t.active !== false && t.keyword);
-  const matched = triggers.find((t) => txt.includes(String(t.keyword).toLowerCase()));
-  const base = String(originBase || getSettings().publicWebUrl || '').trim().replace(/\/+$/, '');
-  const boardUrl = matched?.showcaseSlug ? (base ? `${base}/board/${matched.showcaseSlug}` : `/board/${matched.showcaseSlug}`) : '';
-  const replyBody = matched
-    ? `${matched.reply}${boardUrl ? `\nView board: ${boardUrl}` : ''}`
-    : (col('waMessages').filter((m) => m.contactId === contact.id && m.direction === 'inbound').length <= 1 ? cfg.welcomeReply : '');
-  if (!replyBody) return null;
+// The public address for links in messages that don't start from a request (a client's own WhatsApp message).
+let lastBase = '';
+const publicBase = (originBase = '') => String(getSettings().publicWebUrl || originBase || process.env.PUBLIC_BASE_URL || lastBase || '').trim().replace(/\/+$/, '');
 
-  const sent = await waWeb.sendText(contact.phone, replyBody);
+/** Send one automatic message and keep it in the chat. Waits in the outbox while WhatsApp isn't linked. */
+async function sendAuto(contact, body, { title, image = '' } = {}) {
+  const localPath = image.startsWith('/uploads/') ? path.join(UPLOADS_ROOT, path.normalize(image.slice('/uploads/'.length)).replace(/^(\.\.[/\\])+/, '')) : '';
+  const sent = image ? await waWeb.sendMedia(contact.phone, { link: image, localPath, caption: body }) : await waWeb.sendText(contact.phone, body);
   if (!sent.success) {
-    recordWaEvent({
-      kind: 'send_failed',
-      title: `Auto-reply failed for ${contact.name}`,
-      detail: sent.error || 'Could not send via WhatsApp Web',
-      phone: contact.phone,
-      status: 'failed',
-      initiatedBy: 'Auto-Reply Bot',
-      contactId: contact.id,
-    });
+    recordWaEvent({ kind: 'send_failed', title: `Auto-reply failed for ${contact.name}`, detail: sent.error || 'Could not send via WhatsApp Web', phone: contact.phone, status: 'failed', initiatedBy: 'Auto-Reply Bot', contactId: contact.id });
     return null;
   }
-
+  const status = sent.simulated ? 'queued' : 'sent';
   const msg = insert('waMessages', {
-    contactId: contact.id,
-    direction: 'outbound',
-    type: 'text',
-    body: replyBody,
-    wamid: sent.messageId,
-    simulated: !!sent.simulated,
-    status: sent.simulated ? 'queued' : 'sent',
-    autoReply: true,
-    timestamp: new Date().toISOString(),
+    contactId: contact.id, direction: 'outbound', type: image ? 'image' : 'text', body, ...(image ? { mediaUrl: image } : {}), wamid: sent.messageId, simulated: !!sent.simulated,
+    ...(sent.simulated ? { outbox: true } : {}), status, autoReply: true, timestamp: new Date().toISOString(),
   });
-  update('waContacts', contact.id, { lastMessageText: replyBody, lastMessageAt: msg.timestamp });
+  update('waContacts', contact.id, { lastMessageText: body, lastMessageAt: msg.timestamp });
   broadcast('message', { contactId: contact.id, message: msg });
   emitRealtime('workspace', 'wa:message', { contactId: contact.id, message: msg });
-
-  recordWaEvent({
-    kind: 'auto_reply',
-    title: matched ? `Auto-reply triggered (#${matched.keyword})` : 'Welcome auto-reply initiated',
-    detail: `To ${contact.name} (+${contact.phone}): ${replyBody.slice(0, 110)}`,
-    phone: contact.phone,
-    status: sent.simulated ? 'queued' : 'sent',
-    simulated: !!sent.simulated,
-    initiatedBy: 'Auto-Reply Bot',
-    contactId: contact.id,
-  });
+  recordWaEvent({ kind: 'auto_reply', title: title || 'Auto-reply sent', detail: `To ${contact.name} (+${contact.phone}): ${body.slice(0, 110)}`, phone: contact.phone, status, simulated: !!sent.simulated, initiatedBy: 'Auto-Reply Bot', contactId: contact.id });
   return msg;
 }
 
-async function handleInboundMessage({ phone, pushname, text, wamid }) {
+async function alertOwner(text, contact) {
+  recordWaEvent({ kind: 'client_alert', title: 'New WhatsApp enquiry', detail: text, phone: contact.phone, status: 'info', initiatedBy: 'WhatsApp assistant', contactId: contact.id });
+  emitRealtime('workspace', 'wa:alert', { text, contactId: contact.id });
+  const to = cleanPhone(getRoot('whatsapp')?.alertNumber || getSettings().dailySummaryTo || '');
+  const own = cleanPhone(waWeb.getStatus().phone || '');
+  if (to.length >= 10 && to !== own && waWeb.getStatus().status === 'connected') await waWeb.sendText(to, text).catch(() => {});
+}
+
+const HAND_PAUSE_MS = 12 * 3600e3; // after the owner writes by hand, keywords stay quiet this long
+const MAX_AUTO_PER_DAY = 15; // two bots talking to each other stop here
+
+async function runAutoReply(contact, inboundText, originBase = '', { isNew = false } = {}) {
+  const cfg = waConfig();
+  if (!cfg.enabled) return null;
+  const now = Date.now();
+  if (contact.handRepliedAt && now - new Date(contact.handRepliedAt).getTime() < HAND_PAUSE_MS) return null;
+  const today = col('waMessages').filter((m) => m.contactId === contact.id && m.autoReply && now - new Date(m.timestamp || 0).getTime() < 864e5).length;
+  if (today >= MAX_AUTO_PER_DAY) return null;
+  const base = publicBase(originBase);
+
+  const byCode = replyForCode(inboundText, base);
+  if (byCode) return sendAuto(contact, byCode.text, { title: 'Product details sent (reply code)', image: byCode.image });
+
+  const txt = String(inboundText || '').toLowerCase();
+  const matched = (cfg.triggers || []).filter((t) => t.active !== false && t.keyword).find((t) => txt.includes(String(t.keyword).toLowerCase()));
+  if (matched) {
+    const boardUrl = matched.showcaseSlug ? `${base}/board/${matched.showcaseSlug}` : '';
+    return sendAuto(contact, `${matched.reply}${boardUrl ? `\nView board: ${boardUrl}` : ''}`, { title: `Auto-reply triggered (#${matched.keyword})` });
+  }
+
+  // Everything below is only for a chat that started after WhatsApp was linked, and only until the owner writes.
+  if ((!isNew && !contact.flow) || contact.handRepliedAt) return null;
+  if (!assistantOn()) return isNew && cfg.welcomeReply ? sendAuto(contact, cfg.welcomeReply, { title: 'Welcome auto-reply sent' }) : null;
+  const out = clientStep(contact, inboundText, { base, greeting: cfg.welcomeReply });
+  let last = null;
+  for (const text of out.replies) last = await sendAuto(findById('waContacts', contact.id) || contact, text, { title: out.showcaseId ? 'Client board sent by the assistant' : 'Assistant asked the client' });
+  if (out.alert) await alertOwner(out.alert, contact);
+  return last;
+}
+
+const EXT = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'application/pdf': '.pdf', 'application/zip': '.zip', 'application/postscript': '.ai' };
+export async function handleInboundMessage({ phone, pushname, text, wamid, isNew = false, file = null }) {
   ensureWaSeeded();
+  if (wamid && col('waMessages').some((m) => m.wamid === wamid)) return;
+  const known = col('waContacts').some((c) => cleanPhone(c.phone) === cleanPhone(phone));
   const contact = findOrCreateContact(phone, pushname);
   const ts = new Date().toISOString();
+  const type = String(file?.type || '').split(';')[0];
+  const kept = file && EXT[type] ? keepBuffer(Buffer.from(file.data, 'base64'), file.name || `whatsapp${EXT[type]}`, { by: contact.name || `+${contact.phone}`, source: 'whatsapp' }) : null;
   const inbound = insert('waMessages', {
     contactId: contact.id,
     direction: 'inbound',
-    type: 'text',
+    type: kept ? (type.startsWith('image/') ? 'image' : 'file') : 'text',
     body: text,
+    ...(kept ? { mediaUrl: kept.url, fileName: kept.name } : {}),
     wamid: wamid || `ww.in.${Date.now()}`,
     status: 'delivered',
     timestamp: ts,
@@ -194,7 +214,54 @@ async function handleInboundMessage({ phone, pushname, text, wamid }) {
     initiatedBy: contact.name || `+${contact.phone}`,
     contactId: contact.id,
   });
-  await runAutoReply(contact, text);
+  const member = teamMemberFor(phone);
+  if (member) {
+    if (waConfig().enabled && getRoot('whatsapp')?.teamCommands !== false && isTeamCommand(text, member)) await sendAuto(contact, await staffMessage(member, text, { baseUrl: publicBase() }), { title: `Answered ${member.name}` });
+    return;
+  }
+  await runAutoReply(contact, text, '', { isNew: isNew && !known });
+}
+
+/** The owner wrote in this chat from the phone or the app: the assistant steps back. */
+export function noteHandReply({ phone, text, wamid }) {
+  const contact = col('waContacts').find((c) => cleanPhone(c.phone) === cleanPhone(phone));
+  if (!contact) return;
+  const ts = new Date().toISOString();
+  if (text && !(wamid && col('waMessages').some((m) => m.wamid === wamid))) {
+    const msg = insert('waMessages', { contactId: contact.id, direction: 'outbound', type: 'text', body: String(text).slice(0, 4096), wamid, status: 'sent', fromPhone: true, timestamp: ts });
+    broadcast('message', { contactId: contact.id, message: msg });
+    emitRealtime('workspace', 'wa:message', { contactId: contact.id, message: msg });
+  }
+  update('waContacts', contact.id, { handRepliedAt: ts, ...(text ? { lastMessageText: String(text).slice(0, 400), lastMessageAt: ts } : {}) });
+}
+
+// ---- Outbox: messages written while WhatsApp was not linked go out once it is ----
+const OUTBOX_MAX_AGE = 48 * 3600e3;
+let flushing = false;
+export async function flushOutbox({ gapMs = 2500, wa = waWeb } = {}) {
+  if (flushing) return 0;
+  flushing = true;
+  let done = 0;
+  try {
+    const waiting = col('waMessages').filter((m) => m.outbox && m.status === 'queued').sort((a, b) => String(a.timestamp).localeCompare(String(b.timestamp)));
+    for (const m of waiting) {
+      if (wa.getStatus().status !== 'connected') break;
+      const contact = findById('waContacts', m.contactId);
+      const age = Date.now() - new Date(m.timestamp || 0).getTime();
+      // An answer from yesterday's bot, or anything older than two days, would only confuse the client.
+      if (!contact || age > OUTBOX_MAX_AGE || (m.autoReply && age > 3600e3)) { update('waMessages', m.id, { status: 'expired', outbox: false }); continue; }
+      const localPath = String(m.mediaUrl || '').startsWith('/uploads/') ? path.join(UPLOADS_ROOT, path.basename(m.mediaUrl)) : '';
+      const sent = m.mediaUrl ? await wa.sendMedia(contact.phone, { link: m.mediaUrl, localPath, caption: m.body }) : await wa.sendText(contact.phone, m.body);
+      if (sent.simulated) break;
+      const row = update('waMessages', m.id, { status: sent.success ? 'sent' : 'failed', outbox: false, simulated: false, wamid: sent.messageId || m.wamid, sentAt: new Date().toISOString(), ...(sent.success ? {} : { error: String(sent.error || '').slice(0, 200) }) });
+      if (sent.success) done += 1;
+      broadcast('message', { contactId: contact.id, message: row });
+      emitRealtime('workspace', 'wa:message', { contactId: contact.id, message: row });
+      if (gapMs) await new Promise((r) => setTimeout(r, gapMs));
+    }
+  } finally { flushing = false; }
+  if (done) recordWaEvent({ kind: 'outbox', title: `${done} waiting message${done === 1 ? '' : 's'} sent`, status: 'sent', initiatedBy: 'WhatsApp Web' });
+  return done;
 }
 
 export function createWaWebhookRouter() {
@@ -213,7 +280,8 @@ const DISABLED_BULK = (_req, res) =>
 export function createWaRouter() {
   const r = Router();
 
-  r.use((_req, _res, next) => {
+  r.use((req, _res, next) => {
+    lastBase = `${req.headers['x-forwarded-proto'] || req.protocol}://${req.headers['x-forwarded-host'] || req.get('host')}`;
     ensureWaSeeded();
     next();
   });
@@ -248,8 +316,10 @@ export function createWaRouter() {
     onStatus: (s) => {
       broadcast('web_status', s);
       emitRealtime('workspace', 'wa:status', s);
+      if (s.status === 'connected') setTimeout(() => flushOutbox().catch((e) => console.warn('[whatsapp] outbox', e.message)), 4000);
     },
     onInbound: (m) => handleInboundMessage(m),
+    onOwn: (m) => noteHandReply(m),
     onEvent: (ev) => recordWaEvent({ ...ev, initiatedBy: 'WhatsApp Web' }),
   };
 
@@ -340,7 +410,7 @@ export function createWaRouter() {
       : [];
     const wa = waConfig();
     const store = getSettings();
-    const assistantMessages = [...col('waAssistantMessages')].sort((a, b) => new Date(a.at || 0) - new Date(b.at || 0));
+    const assistantMessages = col('waAssistantMessages').filter((m) => !m.thread).sort((a, b) => new Date(a.at || 0) - new Date(b.at || 0));
     res.json({
       dashboard: buildDashboardPayload(),
       conversations: contacts,
@@ -353,6 +423,9 @@ export function createWaRouter() {
         businessNumber: wa.businessNumber,
         welcomeReply: wa.welcomeReply,
         triggers: wa.triggers,
+        clientAssistant: wa.clientAssistant,
+        teamCommands: wa.teamCommands,
+        alertNumber: wa.alertNumber,
         webSession,
         storeName: store.storeName,
       },
@@ -407,7 +480,7 @@ export function createWaRouter() {
       status: 'sent',
       timestamp: new Date().toISOString(),
     });
-    update('waContacts', contact.id, { lastMessageText: msg.body, lastMessageAt: msg.timestamp });
+    update('waContacts', contact.id, { lastMessageText: msg.body, lastMessageAt: msg.timestamp, handRepliedAt: msg.timestamp });
     broadcast('message', { contactId: contact.id, message: msg });
     emitRealtime('workspace', 'wa:message', { contactId: contact.id, message: msg });
     recordWaEvent({
@@ -431,7 +504,7 @@ export function createWaRouter() {
 
   // Natural Language Assistant Chat (Category link + Client lead + Auto WhatsApp Send)
   r.get('/assistant/history', (_req, res) => {
-    const items = [...col('waAssistantMessages')].sort((a, b) => new Date(a.at || 0) - new Date(b.at || 0));
+    const items = col('waAssistantMessages').filter((m) => !m.thread).sort((a, b) => new Date(a.at || 0) - new Date(b.at || 0));
     res.json({ messages: items, webSession: waWeb.getStatus() });
   });
 
@@ -462,6 +535,9 @@ export function createWaRouter() {
       businessNumber: wa.businessNumber,
       welcomeReply: wa.welcomeReply,
       triggers: wa.triggers,
+      clientAssistant: wa.clientAssistant,
+      teamCommands: wa.teamCommands,
+      alertNumber: wa.alertNumber,
       webSession: waWeb.getStatus(),
       storeName: store.storeName,
     });
@@ -472,6 +548,9 @@ export function createWaRouter() {
       ...(req.body.enabled != null ? { enabled: !!req.body.enabled } : {}),
       ...(req.body.businessNumber != null ? { businessNumber: str(req.body.businessNumber, 40) } : {}),
       ...(req.body.welcomeReply != null ? { welcomeReply: str(req.body.welcomeReply, 600) } : {}),
+      ...(typeof req.body.clientAssistant === 'boolean' ? { clientAssistant: req.body.clientAssistant } : {}),
+      ...(typeof req.body.teamCommands === 'boolean' ? { teamCommands: req.body.teamCommands } : {}),
+      ...(req.body.alertNumber != null ? { alertNumber: str(req.body.alertNumber, 20).replace(/[^\d+]/g, '') } : {}),
       ...(Array.isArray(req.body.triggers) ? { triggers: req.body.triggers.slice(0, 30) } : {}),
     });
     recordWaEvent({
@@ -578,9 +657,10 @@ export function createWaRouter() {
       wamid: sent.messageId,
       simulated: !!sent.simulated,
       status: sent.simulated ? 'queued' : 'sent',
+      ...(sent.simulated ? { outbox: true } : {}),
       timestamp: new Date().toISOString(),
     });
-    update('waContacts', contact.id, { lastMessageText: msg.body, lastMessageAt: msg.timestamp });
+    update('waContacts', contact.id, { lastMessageText: msg.body, lastMessageAt: msg.timestamp, handRepliedAt: msg.timestamp });
     broadcast('message', { contactId: contact.id, message: msg });
     emitRealtime('workspace', 'wa:message', { contactId: contact.id, message: msg });
 
@@ -620,9 +700,10 @@ export function createWaRouter() {
       wamid: sent.messageId,
       simulated: !!sent.simulated,
       status: sent.simulated ? 'queued' : 'sent',
+      ...(sent.simulated ? { outbox: true } : {}),
       timestamp: new Date().toISOString(),
     });
-    update('waContacts', contact.id, { lastMessageText: msg.body, lastMessageAt: msg.timestamp });
+    update('waContacts', contact.id, { lastMessageText: msg.body, lastMessageAt: msg.timestamp, handRepliedAt: msg.timestamp });
     broadcast('message', { contactId: contact.id, message: msg });
     emitRealtime('workspace', 'wa:message', { contactId: contact.id, message: msg });
 
@@ -673,8 +754,25 @@ export function createWaRouter() {
       contactId: contact.id,
     });
     const originBase = `${req.headers['x-forwarded-proto'] || req.protocol}://${req.headers['x-forwarded-host'] || req.get('host')}`;
-    const autoReply = await runAutoReply(contact, text, originBase);
+    const isNew = !col('waMessages').some((m) => m.contactId === contact.id && m.id !== inbound.id);
+    const autoReply = await runAutoReply(findById('waContacts', contact.id), text, originBase, { isNew });
     res.json({ ok: true, inbound, autoReply });
+  });
+
+  // Take a waiting message back before WhatsApp is linked.
+  r.delete('/messages/:id', (req, res) => {
+    const m = findById('waMessages', req.params.id);
+    if (!m) return res.status(404).json({ error: 'Message not found' });
+    if (m.status !== 'queued') return res.status(409).json({ error: 'This message has already gone out.' });
+    res.json({ ok: remove('waMessages', m.id) });
+  });
+  // Let the assistant answer this chat again, or stop it.
+  r.patch('/contacts/:id', (req, res) => {
+    const c = findById('waContacts', req.params.id);
+    if (!c) return res.status(404).json({ error: 'Contact not found' });
+    if (req.body?.assistant === 'on') return res.json(update('waContacts', c.id, { handRepliedAt: '', flow: { step: '' } }));
+    if (req.body?.assistant === 'off') return res.json(update('waContacts', c.id, { handRepliedAt: new Date().toISOString() }));
+    return res.status(400).json({ error: 'Nothing to change.' });
   });
 
   // Reusable Quick Replies (for 1-to-1 WhatsApp Web chats)

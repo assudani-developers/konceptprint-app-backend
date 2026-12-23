@@ -3,6 +3,8 @@ import fs from 'fs';
 import multer from 'multer';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { recordFile, fileNameFor } from '../lib/files.js';
+import { staffOf } from '../lib/showcaseAccess.js';
 import { rateLimit } from '../lib/rateLimit.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -34,11 +36,7 @@ function verifyAndSanitizeUpload(filePath, ext) {
 const upload = multer({
   storage: multer.diskStorage({
     destination: UPLOAD_DIR,
-    filename: (_req, file, cb) => {
-      const ext = path.extname(file.originalname).toLowerCase();
-      const base = path.basename(file.originalname, ext).toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40) || 'file';
-      cb(null, `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}-${base}${ext}`);
-    },
+    filename: (_req, file, cb) => cb(null, fileNameFor(file.originalname)),
   }),
   limits: { fileSize: 25 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
@@ -49,7 +47,7 @@ const upload = multer({
 
 const r = Router();
 r.post('/', rateLimit({ tier: 'uploads', windowMs: 10 * 60e3, max: 60 }), (req, res) => {
-  upload.single('file')(req, res, (err) => {
+  upload.single('file')(req, res, async (err) => {
     if (err) return res.status(400).json({ error: err.message });
     if (!req.file) return res.status(400).json({ error: 'No file received.' });
     const ext = path.extname(req.file.originalname).toLowerCase();
@@ -57,6 +55,8 @@ r.post('/', rateLimit({ tier: 'uploads', windowMs: 10 * 60e3, max: 60 }), (req, 
       fs.unlink(req.file.path, () => {});
       return res.status(400).json({ error: 'Uploaded file content does not match its extension.' });
     }
+    const staff = await staffOf(req).catch(() => null);
+    recordFile({ url: `/uploads/${req.file.filename}`, name: req.file.originalname, size: req.file.size, by: staff?.name || 'Client' });
     res.json({ url: `/uploads/${req.file.filename}`, name: req.file.originalname, size: req.file.size });
   });
 });

@@ -11,7 +11,7 @@ const ui = { q: '', filter: 'all', cat: 'all', open: null, img: 0, sheet: false,
 const $ = (id) => document.getElementById(id);
 const dec = (v) => String(v == null ? '' : v).replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n))).replace(/&(amp|quot|#39|apos);/g, (m) => ({ '&amp;': '&', '&quot;': '"', '&#39;': "'", '&apos;': "'" })[m]);
 const esc = (v) => dec(v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-const inr = (n, dec) => '₹' + (Number(n) || 0).toLocaleString('en-IN', { minimumFractionDigits: dec ? 2 : 0, maximumFractionDigits: dec ? 2 : 0 });
+const inr = (n, dec) => (V.currency || '₹') + (Number(n) || 0).toLocaleString(V.locale || 'en-IN', { minimumFractionDigits: dec ? 2 : 0, maximumFractionDigits: dec ? 2 : 0 });
 const money = (n) => inr(n, Math.round(Number(n) * 100) % 100 !== 0);
 const img = (u) => (!u ? '' : u.startsWith('http') || u.startsWith('data:') ? u : ORIGIN + u);
 const day = (d) => (d ? new Date(d).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : '');
@@ -44,6 +44,13 @@ const I = {
 // ---------- derived state ----------
 const products = () => sc.products || [];
 const lineOf = (pid) => (sc.shortlist || []).find((l) => l.productId === pid);
+// A product with sizes or colours has one line for each one picked. A line's key names both.
+const linesOf = (pid) => (sc.shortlist || []).filter((l) => l.productId === pid);
+const keyOf = (l) => (l.variantId ? l.productId + '~' + l.variantId : l.productId);
+const byKey = (k) => (sc.shortlist || []).find((l) => keyOf(l) === k);
+const hasVariants = (p) => (p.variants || []).length > 0;
+const pcsOf = (pid) => linesOf(pid).reduce((a, l) => a + (Number(l.qty) || 0), 0);
+const lineName = (l) => (l.productName || '');
 const nope = () => new Set(sc.notForUs || []);
 const seen = () => new Set(sc.seenIds || []);
 const status = () => sc.quoteStatus || 'draft';
@@ -93,6 +100,7 @@ function toggle(pid) {
   if (locked()) return;
   const p = products().find((x) => x.id === pid);
   const has = !!lineOf(pid);
+  if (!has && hasVariants(p)) { openProduct(pid); toast('Enter how many you need of each'); return; }
   const next = shortlistWith((list) => (has ? list.filter((l) => l.productId !== pid) : [...list, { productId: pid, qty: p.minQty || 1, selections: {}, brandingNote: '', mockupUrl: '', mockupStatus: 'pending' }]));
   const nf = (sc.notForUs || []).filter((x) => x !== pid);
   patch({ shortlist: next, notForUs: nf, seenIds: [pid] }, has ? 'Removed from shortlist' : 'Added to shortlist');
@@ -103,15 +111,41 @@ function notForUs(pid, on) {
   if (on) nf.add(pid); else nf.delete(pid);
   patch({ notForUs: [...nf], seenIds: [pid] });
 }
-function setQty(pid, qty) {
-  const l = lineOf(pid); if (!l || locked()) return;
-  const q = Math.max(l.minQty || 1, Math.floor(Number(qty) || 0));
-  l.qty = q;
-  document.querySelectorAll('[data-qty="' + pid + '"]').forEach((el) => { if (el !== document.activeElement) el.value = q; });
-  clearTimeout(qtyTimer);
-  qtyTimer = setTimeout(() => patch({ shortlist: (sc.shortlist || []).map((x) => (x.productId === pid ? { ...x, qty: q } : x)) }), 600);
+function removeLine(key) {
+  if (locked()) return;
+  patch({ shortlist: (sc.shortlist || []).filter((l) => keyOf(l) !== key) }, 'Removed from shortlist');
 }
-function bump(pid, d) { const l = lineOf(pid); if (l) setQty(pid, (Number(l.qty) || 0) + d * Math.max(1, l.minQty >= 50 ? 10 : 1)); }
+const variantWants = {};
+function setVariantQty(pid, vid, qty) {
+  if (locked()) return;
+  variantWants[pid + '~' + vid] = Math.max(0, Math.min(1000000, Math.floor(Number(qty) || 0)));
+  clearTimeout(qtyTimer);
+  qtyTimer = setTimeout(async () => {
+    let list = (sc.shortlist || []).map((l) => ({ ...l }));
+    const wants = { ...variantWants };
+    for (const [k, q] of Object.entries(wants)) {
+      const [pp, v] = k.split('~');
+      const at = list.findIndex((l) => keyOf(l) === k);
+      if (q > 0) list = list.filter((l) => l.productId !== pp || l.variantId);
+      const i = list.findIndex((l) => keyOf(l) === k);
+      if (q <= 0) { if (at >= 0) list = list.filter((l) => keyOf(l) !== k); }
+      else if (i >= 0) list[i].qty = q;
+      else list.push({ productId: pp, variantId: v, qty: q, selections: {}, brandingNote: '', mockupUrl: '', mockupStatus: 'pending' });
+    }
+    if (await patch({ shortlist: list, notForUs: (sc.notForUs || []).filter((x) => x !== pid), seenIds: [pid] })) {
+      for (const [k, q] of Object.entries(wants)) if (variantWants[k] === q) delete variantWants[k];
+    }
+  }, 700);
+}
+function setQty(key, qty) {
+  const l = byKey(key); if (!l || locked()) return;
+  const q = Math.max(l.variantId ? 1 : l.minQty || 1, Math.floor(Number(qty) || 0));
+  l.qty = q;
+  document.querySelectorAll('[data-qty="' + key + '"]').forEach((el) => { if (el !== document.activeElement) el.value = q; });
+  clearTimeout(qtyTimer);
+  qtyTimer = setTimeout(() => patch({ shortlist: (sc.shortlist || []).map((x) => (keyOf(x) === key ? { ...x, qty: q } : x)) }), 600);
+}
+function bump(key, d) { const l = byKey(key); if (l) setQty(key, (Number(l.qty) || 0) + d * Math.max(1, l.minQty >= 50 ? 10 : 1)); }
 function setVariant(pid, name, value) {
   const l = lineOf(pid); if (!l || locked()) return;
   patch({ shortlist: (sc.shortlist || []).map((x) => (x.productId === pid ? { ...x, selections: { ...(x.selections || {}), [name]: value } } : x)) });
@@ -126,7 +160,7 @@ function markSeen(pid) {
 // ---------- header, banners, delivery ----------
 function renderHead() {
   const n = products().length;
-  const picked = (sc.shortlist || []).length;
+  const picked = new Set((sc.shortlist || []).map((l) => l.productId)).size;
   const rev = reviewedCount();
   const pct = n ? rev / n : 0;
   const C = 2 * Math.PI * 18;
@@ -221,7 +255,7 @@ function renderTools() {
   const n = nope(); const s = seen();
   const all = products();
   if (!all.length) { $('tools').innerHTML = ''; return; }
-  const counts = { all: all.length, shortlisted: (sc.shortlist || []).length, unseen: all.filter((p) => !lineOf(p.id) && !n.has(p.id) && !s.has(p.id)).length, nope: all.filter((p) => n.has(p.id)).length };
+  const counts = { all: all.length, shortlisted: new Set((sc.shortlist || []).map((l) => l.productId)).size, unseen: all.filter((p) => !lineOf(p.id) && !n.has(p.id) && !s.has(p.id)).length, nope: all.filter((p) => n.has(p.id)).length };
   const seg = [['all', 'All'], ['shortlisted', 'Shortlisted'], ['unseen', 'Not seen'], ['nope', 'Not for us']]
     .map(([k, l]) => '<button class="' + (ui.filter === k ? 'on' : '') + '" onclick="setFilter(\'' + k + '\')">' + l + '<em>' + counts[k] + '</em></button>').join('');
   const cats = categories();
@@ -234,13 +268,19 @@ function setFilter(k) { ui.filter = k; renderTools(); renderGrid(); }
 function setCat(c) { ui.cat = c; renderTools(); renderGrid(); }
 function actions(p, inDetail) {
   const l = lineOf(p.id);
-  if (approved()) return l ? '<div class="inorder">' + I.check.replace('<svg', '<svg width="15" height="15"') + ' In your order · ' + l.qty + ' ' + esc(l.unitLabel || 'pcs') + '</div>' : '';
-  if (quoteOpen()) return l ? '<div class="inorder">' + I.lock.replace('<svg', '<svg width="14" height="14"') + ' In your quote · ' + l.qty + ' ' + esc(l.unitLabel || 'pcs') + '</div>' : '';
+  if (approved()) return l ? '<div class="inorder">' + I.check.replace('<svg', '<svg width="15" height="15"') + ' In your order · ' + pcsOf(p.id) + ' ' + esc(l.unitLabel || 'pcs') + '</div>' : '';
+  if (quoteOpen()) return l ? '<div class="inorder">' + I.lock.replace('<svg', '<svg width="14" height="14"') + ' In your quote · ' + pcsOf(p.id) + ' ' + esc(l.unitLabel || 'pcs') + '</div>' : '';
   if (nope().has(p.id)) return '<div class="undo">Marked not for us · <button onclick="event.stopPropagation();notForUs(\'' + p.id + '\',false)">Undo</button></div>';
+  if (l && (l.variantId || hasVariants(p))) {
+    const n = linesOf(p.id).filter((x) => x.variantId).length;
+    return (inDetail ? '<div class="inorder" style="flex:1">' : '<button class="b grow" onclick="openProduct(\'' + p.id + '\')">') + (n ? n + (n === 1 ? ' option · ' : ' options · ') : '') + pcsOf(p.id) + ' ' + esc(p.unitLabel || 'pcs') + (inDetail ? '</div>' : '</button>')
+      + '<button class="b ic pri" title="Remove from shortlist" aria-label="Remove from shortlist" onclick="toggle(\'' + p.id + '\')">' + I.heartF + '</button>';
+  }
   if (l) {
     return '<div class="step"><button aria-label="Decrease quantity" onclick="bump(\'' + p.id + '\',-1)">−</button><input type="number" inputmode="numeric" data-qty="' + p.id + '" value="' + l.qty + '" min="' + (l.minQty || 1) + '" onchange="setQty(\'' + p.id + '\',this.value)"><button aria-label="Increase quantity" onclick="bump(\'' + p.id + '\',1)">+</button></div>'
       + '<button class="b ic pri" title="Remove from shortlist" aria-label="Remove from shortlist" onclick="toggle(\'' + p.id + '\')">' + I.heartF + '</button>';
   }
+  if (inDetail && hasVariants(p)) return '<div class="note" style="flex:1">Enter how many you need of each option above.</div>';
   return '<button class="b grow pri" onclick="toggle(\'' + p.id + '\')">' + I.heart + ' Shortlist</button><button class="b ic" title="Not for us" aria-label="Not for us" onclick="notForUs(\'' + p.id + '\',true)">' + I.down + '</button>' + (inDetail ? '' : '');
 }
 function card(p) {
@@ -288,6 +328,18 @@ function renderBar() {
 // ---------- product detail ----------
 function openProduct(pid) { ui.open = pid; ui.img = 0; markSeen(pid); renderProduct(); $('productBack').classList.add('open'); history.replaceState(null, '', '#p=' + pid); }
 function closeProduct() { ui.open = null; $('productBack').classList.remove('open'); history.replaceState(null, '', location.pathname + location.search); }
+function variantTable(p) {
+  if (!hasVariants(p)) return '';
+  const plain = linesOf(p.id).find((l) => !l.variantId);
+  const total = pcsOf(p.id);
+  return '<div class="box"><small>Options</small><table class="slabs num">' + p.variants.map((v) => {
+    const l = byKey(p.id + '~' + v.id);
+    const q = variantWants[p.id + '~' + v.id] ?? (l ? l.qty : '');
+    return '<tr><td>' + (v.image ? '<img src="' + esc(img(v.image)) + '" alt="" style="width:34px;height:34px;object-fit:cover;border-radius:6px;vertical-align:middle;margin-right:8px">' : '') + esc(v.name) + (v.inStock === false ? ' <span class="muted">· made to order</span>' : '') + '<div class="muted" style="font-size:12.5px">' + money(l ? l.unit : v.unit) + ' each</div></td><td style="text-align:right">'
+      + (locked() ? (l ? l.qty : '–') : '<input class="in" style="width:92px;text-align:right" type="number" min="0" inputmode="numeric" placeholder="0" aria-label="Quantity for ' + esc(v.name) + '" value="' + q + '" oninput="setVariantQty(\'' + p.id + '\',\'' + esc(v.id) + '\',this.value)">') + '</td></tr>';
+  }).join('') + '</table>' + (plain ? '<div class="muted" style="font-size:12.5px">' + plain.qty + ' ' + esc(p.unitLabel || 'pcs') + ' without an option chosen yet.</div>' : '')
+    + (total && total < (p.minQty || 1) ? '<div class="muted" style="font-size:12.5px;color:var(--bad)">Minimum ' + p.minQty + ' in total. You have ' + total + '.</div>' : '') + '</div>';
+}
 function renderProduct() {
   const p = products().find((x) => x.id === ui.open); if (!p) return;
   const l = lineOf(p.id);
@@ -298,13 +350,14 @@ function renderProduct() {
   const link = location.origin + location.pathname + '#p=' + p.id;
   const waText = 'Hi ' + (V.contactName || V.name) + ', I have a question about ' + p.name + (p.sku ? ' (' + p.sku + ')' : '') + ': ' + link;
   const opts = (p.options || []).filter((o) => (o.values || []).length > 1);
-  $('productBody').innerHTML = '<div class="pd"><div class="gal"><div class="main">' + (main ? '<img src="' + esc(img(main)) + '" alt="">' : '<span class="none" style="position:static;color:#b9b4ab">' + I.box.replace('<svg', '<svg width="60" height="60"') + '</span>') + '</div>'
+  $('productBody').innerHTML = '<div class="pd"><div class="gal"><div class="main">' + (main ? '<img src="' + esc(img(main)) + '" alt=""><a class="ghost" style="position:absolute;right:10px;bottom:10px;text-decoration:none;background:#fff" download target="_blank" rel="noopener" href="' + esc(img(main)) + '">Save photo</a>' : '<span class="none" style="position:static;color:#b9b4ab">' + I.box.replace('<svg', '<svg width="60" height="60"') + '</span>') + '</div>'
     + (pics.length > 1 ? '<div class="thumbs">' + pics.map((u, i) => '<button class="' + (i === ui.img ? 'on' : '') + '" onclick="ui.img=' + i + ';renderProduct()"><img src="' + esc(img(u)) + '" alt=""></button>').join('') + '</div>' : '')
     + (p.videoUrl ? '<div style="padding:0 10px 12px"><a class="b" style="text-decoration:none" href="' + esc(p.videoUrl) + '" target="_blank" rel="noopener">' + I.play + ' Play video</a></div>' : '') + '</div>'
     + '<div class="pi">' + (p.category ? '<div class="cat">' + esc(p.category.name) + '</div>' : '') + '<h2>' + esc(p.name) + '</h2>' + (p.sku ? '<div class="muted" style="font-size:13px;margin-top:-6px">Model ' + esc(p.model || p.sku) + '</div>' : '')
     + '<div><div class="big num"><b>' + money(pi.unit) + '</b>' + (pi.was ? '<s>' + money(pi.was) + '</s>' : '') + '<span class="muted" style="font-size:13px">per ' + esc((p.unitLabel || 'piece').replace(/s$/, '')) + ', excl. ' + esc(taxName) + '</span></div>' + (p.customUnit != null ? '<span class="lab">Special price for you</span>' : '') + '</div>'
     + (p.customUnit == null && tiers.length > 1 ? '<div class="box"><small>Bulk prices</small><table class="slabs num">' + tiers.map((t) => '<tr><td>' + t.min.toLocaleString('en-IN') + '+ ' + esc(p.unitLabel || 'pcs') + '</td><td>' + money(t.price) + '</td></tr>').join('') + '</table></div>' : '')
     + '<div class="box" style="max-width:220px"><small>Minimum order</small>' + (p.minQty || 1) + ' ' + esc((p.minQty || 1) === 1 ? (p.unitLabel || 'pcs').replace(/s$/, '') : (p.unitLabel || 'pcs')) + '</div>'
+    + variantTable(p)
     + (opts.length && l && !locked() ? opts.map((o) => '<div><div class="cat" style="margin-bottom:6px">' + esc(o.name) + '</div><div class="vchips">' + o.values.map((v) => '<button class="' + (((l.selections || {})[o.name] || o.values[0].label) === v.label ? 'on' : '') + '" onclick="setVariant(\'' + p.id + '\',' + esc(JSON.stringify(o.name)) + ',' + esc(JSON.stringify(v.label)) + ')">' + esc(v.label) + (Number(v.add) ? ' <span class="muted">+' + money(v.add) + '</span>' : '') + '</button>').join('') + '</div></div>').join('')
       : opts.length ? opts.map((o) => '<div><div class="cat" style="margin-bottom:6px">' + esc(o.name) + '</div><div class="muted" style="font-size:13.5px">' + o.values.map((v) => esc(v.label)).join(' · ') + '</div></div>').join('') : '')
     + (p.short || p.description ? '<div class="desc">' + esc(p.description || p.short) + '</div>' : '')
@@ -367,10 +420,11 @@ function renderSheet() {
   const s = sc.quoteSummary || {};
   const lines = sc.shortlist || [];
   const pcs = lines.reduce((a, l) => a + (Number(l.qty) || 0), 0);
-  $('sheetHead').innerHTML = 'Your shortlist <span class="muted" style="font-weight:500;font-size:13.5px">· ' + lines.length + ' products · ' + pcs.toLocaleString('en-IN') + ' pcs</span>';
+  const nProducts = new Set(lines.map((l) => l.productId)).size;
+  $('sheetHead').innerHTML = 'Your shortlist <span class="muted" style="font-weight:500;font-size:13.5px">· ' + nProducts + ' product' + (nProducts === 1 ? '' : 's') + ' · ' + pcs.toLocaleString('en-IN') + ' pcs</span>';
   $('sheetBody').innerHTML = lines.map((l) => '<div class="li">' + (l.productImage ? '<img src="' + esc(img(l.productImage)) + '" alt="">' : '<span class="thumb"></span>') + '<div class="tx"><b>' + esc(l.productName) + '</b><span class="num">' + money(l.unit) + ' each · ' + money(l.total) + '</span></div>'
-    + '<div class="step"><button aria-label="Decrease quantity" onclick="bump(\'' + l.productId + '\',-1)">−</button><input type="number" data-qty="' + l.productId + '" value="' + l.qty + '" onchange="setQty(\'' + l.productId + '\',this.value)"><button aria-label="Increase quantity" onclick="bump(\'' + l.productId + '\',1)">+</button></div>'
-    + '<button class="x" title="Remove" aria-label="Remove ' + esc(l.productName) + '" onclick="toggle(\'' + l.productId + '\')">' + I.x + '</button></div>').join('')
+    + '<div class="step"><button aria-label="Decrease quantity" onclick="bump(\'' + esc(keyOf(l)) + '\',-1)">−</button><input type="number" data-qty="' + esc(keyOf(l)) + '" value="' + l.qty + '" onchange="setQty(\'' + esc(keyOf(l)) + '\',this.value)"><button aria-label="Increase quantity" onclick="bump(\'' + esc(keyOf(l)) + '\',1)">+</button></div>'
+    + '<button class="x" title="Remove" aria-label="Remove ' + esc(l.productName) + '" onclick="removeLine(\'' + esc(keyOf(l)) + '\')">' + I.x + '</button></div>').join('')
     + '<div class="sum num"><div><span>Subtotal</span><span>' + money(s.subtotal) + '</span></div>' + (s.discount ? '<div><span>Discount</span><span>− ' + money(s.discount) + '</span></div>' : '') + (s.charges ? '<div><span>' + esc(s.chargesLabel || 'Delivery') + '</span><span>' + money(s.charges) + '</span></div>' : '')
     + (s.taxes || []).map((t) => '<div><span>' + esc(t.label) + '</span><span>' + money(t.amount) + '</span></div>').join('') + '<div class="tot"><span>Estimated total</span><span>' + money(s.total) + '</span></div><div class="muted" style="font-size:12.5px">Final prices come in your quote.</div></div>'
     + '<div style="padding:0 18px 16px"><textarea id="sheetMsg" rows="2" placeholder="Anything we should know? Delivery date, logo, budget… (optional)">' + esc(sc.clientMessage || '') + '</textarea></div>';
@@ -399,7 +453,7 @@ function renderQuote() {
   const logo = V.logo ? '<span class="mark"><img src="' + esc(img(V.logo)) + '" alt=""></span>' : '<span class="mark">' + esc(V.initials) + '</span>';
   $('quoteBody').innerHTML = '<div class="doc"><div class="doc-h"><div class="doc-v">' + logo + '<div><b>' + esc(V.name) + '</b><div class="muted" style="font-size:12.5px">' + [V.phone, V.email].filter(Boolean).map(esc).join(' · ') + '</div>' + (V.gstin ? '<div class="muted" style="font-size:12.5px">GSTIN ' + esc(V.gstin) + '</div>' : '') + '</div></div>'
     + '<div class="doc-t"><b>Quotation</b><div>' + esc(sc.number || '') + ' · v' + (sc.quoteVersion || 1) + '</div><div>Date ' + day(sc.quoteSentAt || sc.updatedAt || sc.createdAt) + '</div>' + (sc.quoteValidUntil ? '<div' + (sc.quoteExpired && !approved() ? ' style="color:var(--bad)"' : '') + '>Valid till ' + day(sc.quoteValidUntil) + '</div>' : '') + '</div></div>'
-    + '<div class="doc-p"><div><small>Prepared for</small><div><b>' + esc(sc.company || sc.clientName) + '</b></div>' + (sc.company && sc.clientName ? '<div>Attn: ' + esc(sc.clientName) + '</div>' : '') + (c.address ? '<div>' + esc(c.address) + '</div>' : '') + ([sc.phone, sc.email].filter(Boolean).length ? '<div>Ph: ' + [sc.phone, sc.email].filter(Boolean).map(esc).join(' · ') + '</div>' : '') + (c.gstin ? '<div><b>GSTIN: ' + esc(c.gstin) + '</b></div>' : '') + (c.state ? '<div>State: ' + esc(c.state) + '</div>' : '') + '</div>'
+    + '<div class="doc-p"><div><small>Prepared for</small><div><b>' + esc(sc.company || sc.clientName) + '</b></div>' + (sc.company && sc.clientName ? '<div>Attn: ' + esc(sc.clientName) + '</div>' : '') + (c.address ? '<div>' + esc(c.address) + '</div>' : '') + (c.contact ? '<div>Ph: ' + esc(c.contact) + '</div>' : '') + (c.gstin ? '<div><b>GSTIN: ' + esc(c.gstin) + '</b></div>' : '') + (c.state ? '<div>State: ' + esc(c.state) + '</div>' : '') + '</div>'
     + (approved() ? '<span class="stamp">' + I.ccheck.replace('<svg', '<svg width="15" height="15"') + ' Approved' + (sc.approvedBy ? ' by ' + esc(sc.approvedBy) : '') + (sc.approvedAt ? ' on ' + day(sc.approvedAt) : '') + (sc.poNumber ? ' · PO ' + esc(sc.poNumber) : '') + '</span>' : '') + '</div>'
     + '<table class="qt num"><thead><tr><th>#</th><th>Item</th><th class="r">Qty</th><th class="r">Rate</th><th class="r">Amount</th></tr></thead><tbody>'
     + (sc.shortlist || []).map((l, i) => { const p = products().find((x) => x.id === l.productId) || {}; const sel = Object.entries(l.selections || {}).map(([k, v]) => k + ': ' + v).join(' · '); return '<tr><td>' + (i + 1) + '</td><td><div class="it">' + (l.productImage ? '<img src="' + esc(img(l.productImage)) + '" alt="">' : '<span class="thumb"></span>') + '<div><b>' + esc(l.productName) + '</b>' + (p.sku ? '<small>' + esc(p.sku) + '</small>' : '') + (sel ? '<small>' + esc(sel) + '</small>' : '') + (l.brandingNote ? '<small><i>“' + esc(l.brandingNote) + '”</i></small>' : '') + '</div></div></td><td class="r">' + l.qty + '</td><td class="r">' + money(l.unit) + '</td><td class="r">' + money(l.total) + '</td></tr>'; }).join('')
@@ -460,11 +514,11 @@ async function sendFiles(input) {
 function openMockups() { renderMockups(); $('mockBack').classList.add('open'); }
 function closeMockups() { $('mockBack').classList.remove('open'); }
 function renderMockups() {
-  const mk = (sc.shortlist || []).filter((l) => l.mockupUrl);
+  const mk = (sc.shortlist || []).filter((l, i, all) => l.mockupUrl && all.findIndex((x) => x.productId === l.productId && x.mockupUrl === l.mockupUrl) === i);
   const chip = (l) => (l.mockupStatus === 'approved' ? '<span class="mstat ok">Approved</span>' : l.mockupStatus === 'changes' ? '<span class="mstat chg">Changes requested</span>' : l.mockupStatus === 'client_design' ? '<span class="mstat mine">Your design · our team is checking it</span>' : '<span class="mstat wait">Waiting for your approval</span>');
   $('mockBody').innerHTML = '<div class="mk">' + mk.map((l) => '<div class="card"><a class="ph" href="' + esc(img(l.mockupUrl)) + '" target="_blank" rel="noopener" title="See the mockup bigger"><img src="' + esc(img(l.mockupUrl)) + '" alt=""></a><div class="cb"><b style="font-size:14.5px">' + esc(l.productName) + '</b>' + chip(l)
     + (l.brandingNote ? '<div class="note">“' + esc(l.brandingNote) + '”</div>' : '') + (l.mockupFeedback ? '<div class="note">Your note: ' + esc(l.mockupFeedback) + '</div>' : '')
-    + (l.mockupStatus === 'pending' ? '<div id="mkc-' + l.productId + '"></div><div class="acts"><button class="b ok grow" onclick="decideMockup(\'' + l.productId + '\',\'approved\')">' + I.check + ' Approve</button><button class="b" onclick="askMockupChange(\'' + l.productId + '\')">Ask for changes</button></div>' : '')
+    + (l.mockupStatus === 'pending' ? '<div id="mkc-' + l.lineIndex + '"></div><div class="acts"><button class="b ok grow" onclick="decideMockup(\'' + l.lineIndex + '\',\'approved\')">' + I.check + ' Approve</button><button class="b" onclick="askMockupChange(\'' + l.lineIndex + '\')">Ask for changes</button></div>' : '')
     + '</div></div>').join('') + '</div>';
 }
 function askMockupChange(pid) {
@@ -472,9 +526,10 @@ function askMockupChange(pid) {
   $('mkn-' + pid).focus();
 }
 async function decideMockup(pid, st) {
+  const line = (sc.shortlist || []).find((l) => l.lineIndex === Number(pid)) || {};
   const note = st === 'changes' ? (($('mkn-' + pid) || {}).value || '').trim() : '';
   if (st === 'changes' && !note) { toast('Please tell us what to change.'); return; }
-  if (await patch({ mockupDecision: { productId: pid, status: st, note } }, st === 'approved' ? 'Mockup approved — thank you!' : "Thanks — we'll update the mockup.")) renderMockups();
+  if (await patch({ mockupDecision: { productId: line.productId, mockupUrl: line.mockupUrl, status: st, note } }, st === 'approved' ? 'Mockup approved — thank you!' : "Thanks — we'll update the mockup.")) renderMockups();
 }
 
 // ---------- page ----------

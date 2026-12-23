@@ -3,12 +3,18 @@ import fs from 'fs';
 import multer from 'multer';
 import path from 'path';
 import { col, findById, insert, update, remove, slugify, code, getSettings } from '../lib/db.js';
-import { optionalUser, requireStaff, readTokenFromReq, staffForToken } from '../lib/auth.js';
-import { isTokenRevoked } from '../lib/infra/redisClient.js';
+import { optionalUser, requireStaff } from '../lib/auth.js';
+import { staffOf, publicShowcase, linkSlug } from '../lib/showcaseAccess.js';
+import { moneyText } from '../lib/money.js';
+import { variantById, variantUnit, publicVariants, slabQty } from '../lib/variants.js';
+import { clientPhoto, clientPhotos } from '../lib/media.js';
+import { hideFor, isLimited } from '../lib/roles.js';
+import { stockOn } from '../lib/stock.js';
+import { noteLinkToken, checkNoteToken } from '../lib/notePages.js';
 import { withMeta, isHiddenWhenOut } from './catalog.js';
 import { UPLOAD_DIR } from './uploads.js';
 import { unitPrice, round2 } from '../lib/pricing.js';
-import { withPriceList, PRICE_LIST_IDS, cleanTiers } from '../lib/productCats.js';
+import { withPriceList, isPriceList, cleanTiers } from '../lib/productCats.js';
 import { withDeals, dealsFor } from '../lib/deals.js';
 import { quoteTotals, gstMode, quoteExpired, amountInWords, DEFAULT_QUOTE_TERMS, last10, giftBuild } from '../lib/showkaseLogic.js';
 import { rateLimit } from '../lib/rateLimit.js';
@@ -71,11 +77,17 @@ function cleanCustomTiers(raw) {
 export function hydrateShowcase(sc, user) {
   const deals = dealsOf(sc);
   const { pricing, ...order } = sc;
-  const allProducts = col('products').filter((p) => p.active);
-  const byId = Object.fromEntries(allProducts.map((p) => [p.id, withMeta(withDeals(withPriceList(p, sc.priceList), deals, sc.customTiers?.[p.id]), user)]));
+  // Lines already on the order stay even when the product is switched off later.
   const picked = new Set((sc.shortlist || []).map((i) => i.productId));
+  const onOrder = new Set([...(sc.productIds || []), ...picked]);
+  const live = new Set();
+  const byId = Object.fromEntries(col('products').filter((p) => onOrder.has(p.id) && (p.active !== false || picked.has(p.id))).map((p) => {
+    if (p.active !== false) live.add(p.id);
+    const view = withMeta(withDeals(withPriceList(p, sc.priceList), deals, sc.customTiers?.[p.id]), user);
+    return [p.id, { ...view, variants: publicVariants(p, view, stockOn(p)) }];
+  }));
   const products = (sc.productIds || [])
-    .map((id) => byId[id])
+    .map((id) => (live.has(id) ? byId[id] : null))
     .filter(Boolean)
     // Out of stock and set to "hide": the client stops seeing it unless it's already on their list.
     .filter((p) => user || picked.has(p.id) || !isHiddenWhenOut(p))
@@ -84,15 +96,21 @@ export function hydrateShowcase(sc, user) {
       return customPrice != null ? { ...p, customUnit: Number(customPrice) } : p;
     });
 
-  const shortlist = (sc.shortlist || []).map((item) => {
+  const shortlist = (sc.shortlist || []).map((item, lineIndex) => {
     const prod = byId[item.productId];
     if (!prod) return null;
     // The team can edit a quote line: exact qty (even below MOQ), own rate, name, GST % and HSN.
-    const qty = item.exactQty ? Math.max(1, Math.floor(Number(item.qty) || 1)) : Math.max(prod.minQty || 1, Math.floor(Number(item.qty) || prod.minQty || 1));
+    const raw = findById('products', prod.id);
+    const variant = variantById(raw, item.variantId);
+    const slab = slabQty(item, sc.shortlist || []);
+    // Sizes and colours are ordered in small numbers; the minimum counts for all of them together.
+    const together = !!variant && slab !== Math.floor(Number(item.qty) || 1);
+    const qty = item.exactQty || together ? Math.max(1, Math.floor(Number(item.qty) || 1)) : Math.max(prod.minQty || 1, Math.floor(Number(item.qty) || prod.minQty || 1));
     const custom = sc.customPrices?.[prod.id];
-    const unit = item.unitOverride != null ? Number(item.unitOverride) : custom != null ? Number(custom) : unitPrice(prod, qty, item.selections || {});
+    const unit = item.unitOverride != null ? Number(item.unitOverride) : custom != null ? Number(custom) : variant ? variantUnit(raw, prod, variant, Math.max(slab, qty), item.selections || {}) : unitPrice(prod, qty, item.selections || {});
     return {
       ...item,
+      lineIndex,
       qty,
       unit,
       total: round2(unit * qty),
@@ -101,7 +119,8 @@ export function hydrateShowcase(sc, user) {
       gstRate: item.gstOverride != null ? Number(item.gstOverride) : (prod.gstRate ?? null),
       hsn: item.hsnOverride || prod.hsn || '',
       edited: item.unitOverride != null || !!item.nameOverride || item.gstOverride != null || !!item.hsnOverride || !!item.exactQty,
-      productImage: prod.images?.[0] || '',
+      productImage: variant?.image || prod.images?.[0] || '',
+      ...(variant ? { variantName: variant.name, variantSku: variant.sku || '', belowMin: Math.max(slab, qty) < (prod.minQty || 1) } : {}),
       unitLabel: prod.unitLabel || 'pcs',
       minQty: prod.minQty || 1,
     };
@@ -166,6 +185,13 @@ export function hydrateShowcase(sc, user) {
   };
 }
 
+// The size / colour picked on a line. Its name labels the line, so two sizes of one product stay two lines.
+function variantOf(i) {
+  if (i.variantId === undefined) return {};
+  const v = variantById(findById('products', s(i.productId, 60)), s(i.variantId, 60));
+  return v ? { variantId: v.id, lineLabel: s(i.lineLabel, 80) || v.name } : { variantId: '' };
+}
+const LINE_FORM = new Set(['productId', 'qty', 'selections', 'brandingNote', 'mockupUrl', 'mockupStatus', 'mockupFeedback', 'mockupPlacement', 'mockupNotNeeded', 'lineLabel', 'mockupApprovedVia', 'mockupApprovedBy', 'clientUnit', 'unitOverride', 'nameOverride', 'gstOverride', 'hsnOverride', 'exactQty', 'mockupHistory']);
 const LINE_MOCKUP = ['pending', 'approved', 'changes', 'client_design'];
 const dayIso = (d) => new Date(Date.now() + 5.5 * 36e5 + d * 864e5).toISOString().slice(0, 10);
 function quoteSentFields(validityDays) {
@@ -181,13 +207,13 @@ function markLeadWon(sc, total) {
   update('leads', lead.id, {
     stage: 'won', wonAt: now, lastContactAt: now, showcaseId: sc.id,
     history: [{ at: now, by: 'Showcase', note: `Won — order approved (${sc.number})` }, ...(lead.history || [])].slice(0, 200),
-    activities: [{ id: `${Date.now().toString(36)}`, kind: 'won', body: `order ${sc.number} approved · ₹${Math.round(total).toLocaleString('en-IN')}`, at: now }, ...(lead.activities || [])].slice(0, 300),
+    activities: [{ id: `${Date.now().toString(36)}`, kind: 'won', body: `order ${sc.number} approved · ${moneyText(Math.round(total))}`, at: now }, ...(lead.activities || [])].slice(0, 300),
   });
   return true;
 }
 
 r.get('/', requireStaff, (req, res) => {
-  res.json(col('showcases').map((sc) => hydrateShowcase(sc, req.user)));
+  res.json(col('showcases').map((sc) => hydrateShowcase(sc, req.staff || null)));
 });
 
 function showcaseInvoices(sc) {
@@ -198,15 +224,22 @@ function showcaseInvoices(sc) {
 
 function broadcastShowcaseUpdate(sc, hydrated) {
   if (!sc) return;
-  const payload = hydrated || hydrateShowcase(sc, null);
+  // Everyone holding the link listens to this room, so only what a client may see goes out.
+  const payload = publicShowcase(hydrated || hydrateShowcase(sc, null));
   emitRealtime(`showcase:${sc.slug}`, 'showcase:updated', { showcase: payload, invoices: showcaseInvoices(sc).map((i) => ({ id: i.id, invoiceNumber: i.invoiceNumber, kind: i.kind, billingMode: i.billingMode, amount: i.amount, payStatus: i.payStatus })) });
   emitRealtime('workspace', 'showcase:updated', { id: sc.id, slug: sc.slug, number: sc.number, quoteStatus: sc.quoteStatus, updatedAt: sc.updatedAt });
 }
 
-r.get('/:slug/live', (req, res) => {
-  const sc = col('showcases').find((x) => x.slug === req.params.slug || x.id === req.params.slug);
+const findShowcase = (req) => col('showcases').find((x) => x.slug === req.params.slug || x.id === req.params.slug);
+const CLOSED = { error: 'This showcase has been closed.' };
+const viewFor = (staff, h) => (isLimited(staff) ? hideFor(staff, h) : staff ? { ...h, invoiceUrl: `/api/showcases/${encodeURIComponent(h.slug)}/invoice?t=${encodeURIComponent(noteLinkToken('order-invoice', h.id))}` } : publicShowcase(h));
+
+r.get('/:slug/live', async (req, res) => {
+  const sc = findShowcase(req);
   if (!sc) return res.status(404).json({ error: 'Showcase not found' });
-  const hydrated = hydrateShowcase(sc, req.user);
+  const staff = await staffOf(req);
+  if (sc.linkClosed && !staff) return res.status(410).json(CLOSED);
+  const hydrated = viewFor(staff, hydrateShowcase(sc, staff));
   const invoices = showcaseInvoices(sc).map((i) => ({
     id: i.id,
     invoiceNumber: i.invoiceNumber,
@@ -220,16 +253,17 @@ r.get('/:slug/live', (req, res) => {
   res.json({ showcase: hydrated, invoices });
 });
 
-r.get('/:slug/invoice', (req, res) => {
-  const sc = col('showcases').find((x) => x.slug === req.params.slug || x.id === req.params.slug);
+r.get('/:slug/invoice', async (req, res) => {
+  const sc = findShowcase(req);
   if (!sc) return res.status(404).send('Showcase not found');
+  if (sc.linkClosed && !checkNoteToken(req.query.t, 'order-invoice', sc.id) && !(await staffOf(req))) return res.status(410).send(CLOSED.error);
   const invoices = showcaseInvoices(sc);
   const picked = req.query.id ? invoices.find((i) => i.id === req.query.id) : invoices[0];
   if (picked) {
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     return res.send(invoiceHtml(picked, getSettings()));
   }
-  const hydrated = hydrateShowcase(sc, req.user);
+  const hydrated = hydrateShowcase(sc, req.staff || null);
   const s = hydrated.quoteSummary || {};
   const fallbackInv = {
     id: sc.id,
@@ -258,16 +292,18 @@ r.get('/:slug/invoice', (req, res) => {
   return res.send(invoiceHtml(fallbackInv, getSettings()));
 });
 
-r.get('/:slug', (req, res) => {
-  const sc = col('showcases').find((x) => x.slug === req.params.slug || x.id === req.params.slug);
+r.get('/:slug', async (req, res) => {
+  const sc = findShowcase(req);
   if (!sc) return res.status(404).json({ error: 'Showcase not found' });
+  const staff = await staffOf(req);
+  if (sc.linkClosed && !staff) return res.status(410).json(CLOSED);
   // The team opening the link isn't counted as the client opening it.
-  if (req.query.track === '1' && !staffForToken(readTokenFromReq(req))) {
+  if (req.query.track === '1' && !staff) {
     const now = new Date().toISOString();
     const upd = update('showcases', sc.id, { views: (sc.views || 0) + 1, lastViewedAt: now, ...(sc.firstViewedAt ? {} : { firstViewedAt: now }) });
     broadcastShowcaseUpdate(upd);
   }
-  res.json(hydrateShowcase(sc, req.user));
+  res.json(viewFor(staff, hydrateShowcase(sc, staff)));
 });
 
 r.post('/', requireStaff, (req, res) => {
@@ -276,8 +312,7 @@ r.post('/', requireStaff, (req, res) => {
   const company = s(b.company, 140) || clientName;
   if (!clientName && !company) return res.status(400).json({ error: 'Client or company name is required.' });
   const title = s(b.title, 160) || `Hand-picked for ${company}`;
-  const baseSlug = slugify(`${company}-${title}`.slice(0, 48)) || 'showcase';
-  const slug = col('showcases').some((x) => x.slug === baseSlug) ? `${baseSlug}-${Date.now().toString(36).slice(-4)}` : baseSlug;
+  const slug = linkSlug(`${company}-${title}`);
   const productIds = Array.isArray(b.productIds) && b.productIds.length
     ? b.productIds.map((x) => s(x, 60)).filter(Boolean)
     : col('products').filter((p) => p.active && p.featured).slice(0, 8).map((p) => p.id);
@@ -291,6 +326,7 @@ r.post('/', requireStaff, (req, res) => {
     mockupStatus: LINE_MOCKUP.includes(i.mockupStatus) ? i.mockupStatus : 'pending',
     mockupFeedback: s(i.mockupFeedback, 300),
     mockupPlacement: i.mockupPlacement && typeof i.mockupPlacement === 'object' ? i.mockupPlacement : null,
+    ...variantOf(i),
   })).filter((i) => i.productId) : [];
 
   const sc = insert('showcases', {
@@ -306,7 +342,7 @@ r.post('/', requireStaff, (req, res) => {
     discountPct: Math.max(0, Math.min(50, Number(b.discountPct) || 0)),
     validityDays: Math.max(1, Math.min(90, Number(b.validityDays) || Number(getSettings().quoteValidityDays) || 14)),
     customerId: s(b.customerId, 60),
-    priceList: PRICE_LIST_IDS.includes(b.priceList) ? b.priceList : (PRICE_LIST_IDS.includes(findById('customers', s(b.customerId, 60))?.priceList) ? findById('customers', s(b.customerId, 60)).priceList : ''),
+    priceList: isPriceList(b.priceList) ? b.priceList : (isPriceList(findById('customers', s(b.customerId, 60))?.priceList) ? findById('customers', s(b.customerId, 60)).priceList : ''),
     clientGstin: s(b.clientGstin, 20).toUpperCase(),
     source: ['whatsapp', 'website', 'team'].includes(b.source) ? b.source : 'team',
     createdBy: req.staff?.id || req.user?.id || '',
@@ -323,7 +359,7 @@ r.post('/', requireStaff, (req, res) => {
     views: 0,
     userId: req.user?.id || null,
   });
-  res.json(hydrateShowcase(sc, req.user));
+  res.json(hydrateShowcase(sc, req.staff || null));
 });
 
 // Duplicate an order: same products for this or another customer; keep its prices or use today's.
@@ -336,8 +372,7 @@ r.post('/:slug/duplicate', requireStaff, (req, res) => {
   const company = cust ? (cust.company || cust.name) : src.company;
   const clientName = cust ? (cust.name || cust.company) : src.clientName;
   const title = s(b.title, 160) || `${src.title} (copy)`;
-  const base = slugify(`${company}-${title}`.slice(0, 48)) || 'showcase';
-  const slug = col('showcases').some((x) => x.slug === base) ? `${base}-${Date.now().toString(36).slice(-4)}` : base;
+  const slug = linkSlug(`${company}-${title}`);
   const live = new Set(col('products').filter((p) => p.active !== false).map((p) => p.id));
   const productIds = (src.productIds || []).filter((id) => live.has(id));
   const skipped = (src.productIds || []).filter((id) => !live.has(id)).map((id) => findById('products', id)?.name || id);
@@ -346,6 +381,7 @@ r.post('/:slug/duplicate', requireStaff, (req, res) => {
   const copyArt = b.copyArtwork === true || (b.copyArtwork == null && sameCustomer);
   const shortlist = (src.shortlist || []).filter((l) => live.has(l.productId)).map((l) => ({
     productId: l.productId, qty: l.qty, selections: l.selections || {}, brandingNote: l.brandingNote || '',
+    ...(l.variantId ? { variantId: l.variantId } : {}), ...(l.lineLabel ? { lineLabel: l.lineLabel } : {}),
     mockupUrl: copyArt && l.mockupStatus === 'approved' ? l.mockupUrl || '' : '', mockupStatus: copyArt && l.mockupStatus === 'approved' ? 'approved' : 'pending',
     mockupFeedback: '', mockupPlacement: copyArt ? l.mockupPlacement || null : null,
   }));
@@ -358,7 +394,7 @@ r.post('/:slug/duplicate', requireStaff, (req, res) => {
     productIds, customPrices: keepPrices ? { ...(src.customPrices || {}) } : {}, customTiers: keepPrices ? { ...(src.customTiers || {}) } : {}, shortlist,
     quoteStatus: 'draft', quoteVersion: 1, poNumber: '', approvedBy: '', views: 0, duplicatedFrom: src.id, userId: req.user?.id || null,
   });
-  res.json({ ...hydrateShowcase(sc, req.user), skipped, products: productIds.length });
+  res.json({ ...hydrateShowcase(sc, req.staff || null), skipped, products: productIds.length });
 });
 
 function lineEdits(i) {
@@ -376,14 +412,40 @@ r.patch('/:slug', async (req, res) => {
   const sc = col('showcases').find((x) => x.slug === req.params.slug || x.id === req.params.slug);
   if (!sc) return res.status(404).json({ error: 'Showcase not found' });
   // Clients (no team login) may only shortlist, approve / ask for changes and give a PO number.
-  const t = readTokenFromReq(req);
-  const staff = t && !(await isTokenRevoked(t.jti)) ? staffForToken(t) : null;
+  const staff = await staffOf(req);
   const raw = req.body || {};
+  if (staff?.role === 'Production') return res.status(403).json({ error: 'The production floor can only update the production checklist.' });
+  // A designer works on the artwork: mockups and branding notes of the lines already there.
+  if (isLimited(staff)) {
+    const mock = ['mockupUrl', 'mockupStatus', 'mockupFeedback', 'mockupPlacement', 'mockupNotNeeded', 'brandingNote'];
+    const byKey = new Map((Array.isArray(raw.shortlist) ? raw.shortlist : []).map((l) => [`${l?.productId}|${l?.lineLabel || ''}`, l]));
+    const list = (sc.shortlist || []).map((l) => ({ ...l, ...Object.fromEntries(Object.entries(byKey.get(`${l.productId}|${l.lineLabel || ''}`) || {}).filter(([k]) => mock.includes(k))) }));
+    const upd = byKey.size ? update('showcases', sc.id, { shortlist: keepMockupHistory(sc.shortlist, list), mockupUpdatedAt: new Date().toISOString() }) : sc;
+    const out = hydrateShowcase(upd, staff);
+    if (byKey.size) broadcastShowcaseUpdate(upd, out);
+    return res.json(viewFor(staff, out));
+  }
   const b = staff ? raw : Object.fromEntries(Object.entries(raw).filter(([k]) => ['shortlist', 'quoteStatus', 'approvedBy', 'poNumber', 'submitShortlist', 'clientMessage', 'approvalNote', 'approvalFiles', 'notForUs', 'seenIds', 'mockupDecision', 'clientRequest', 'clientLogoUpload', 'addSeconds'].includes(k)));
   if (!staff && sc.linkClosed) return res.status(410).json({ error: 'This showcase has been closed.' });
   // While a quote is open the client's shortlist is locked.
   if (!staff && Array.isArray(b.shortlist) && ['sent', 'approved'].includes(sc.quoteStatus)) delete b.shortlist;
   if (!staff && b.quoteStatus && !['approved', 'changes_requested'].includes(b.quoteStatus)) delete b.quoteStatus;
+  // A client can only accept a quote we have sent and that still stands, and can't undo a confirmed order.
+  if (!staff && b.quoteStatus) {
+    const no = (error) => res.status(409).json({ error });
+    if (sc.cancelled) return no('This order has been cancelled. Please contact us.');
+    if (sc.quoteStatus === 'approved') {
+      if (b.quoteStatus === 'changes_requested') return no('This order is already confirmed. Send us a message for any change.');
+      delete b.quoteStatus; // approved twice: nothing more to do
+      delete b.approvedBy;
+    } else if (b.quoteStatus === 'approved') {
+      const q = hydrateShowcase(sc, null);
+      if (sc.quoteStatus !== 'sent') return no('This quote is not final yet. We will send you the final quote to approve.');
+      if (q.quoteExpired) return no('This quote has expired. Please ask us for a fresh one.');
+      if (!q.shortlist.length) return no('There is nothing in this quote yet.');
+      if (q.quoteSummary.zeroPriced.length) return no(`The price of ${q.quoteSummary.zeroPriced[0]} is not set yet. Please contact us.`);
+    }
+  }
   const patch = {};
   for (const k of ['title', 'clientName', 'company', 'phone', 'email', 'budgetLabel', 'notes', 'poNumber', 'approvedBy', 'clientMessage', 'approvalNote', 'chargesLabel', 'quoteTerms', 'customerId', 'deadline']) {
     if (k in b) patch[k] = s(b[k], k === 'quoteTerms' ? 2000 : 1000);
@@ -405,8 +467,11 @@ r.patch('/:slug', async (req, res) => {
   if (b.mockupDecision && typeof b.mockupDecision === 'object' && ['approved', 'changes'].includes(b.mockupDecision.status)) {
     const pid = s(b.mockupDecision.productId, 60);
     const now = new Date().toISOString();
-    if ((sc.shortlist || []).some((i) => i.productId === pid && i.mockupUrl)) {
-      patch.shortlist = (sc.shortlist || []).map((i) => (i.productId === pid ? {
+    // Each size or colour has its own mock-up, so only the lines showing this picture are decided. Old pages send no picture.
+    const seen = b.mockupDecision.mockupUrl === undefined ? null : s(b.mockupDecision.mockupUrl, 1000);
+    const mine = (i) => i.productId === pid && i.mockupUrl && (seen === null || String(i.mockupUrl) === seen);
+    if ((sc.shortlist || []).some(mine)) {
+      patch.shortlist = (sc.shortlist || []).map((i) => (mine(i) ? {
         ...i, mockupStatus: b.mockupDecision.status, mockupFeedback: s(b.mockupDecision.note, 300), mockupDecidedAt: now,
       } : i));
       patch.mockupUpdatedAt = now;
@@ -419,7 +484,7 @@ r.patch('/:slug', async (req, res) => {
     if (!who) return res.status(400).json({ error: 'Who approved it? Enter their name.' });
     const now = new Date().toISOString();
     if ((sc.shortlist || []).some((i) => i.productId === pid)) {
-      patch.shortlist = (sc.shortlist || []).map((i) => (i.productId === pid ? {
+      patch.shortlist = (sc.shortlist || []).map((i) => (i.productId === pid && (b.phoneApproval.lineLabel === undefined || String(i.lineLabel || '') === String(b.phoneApproval.lineLabel || '')) ? {
         ...i, mockupStatus: 'approved', mockupDecidedAt: now, mockupApprovedVia: 'phone', mockupApprovedBy: who, mockupFeedback: s(b.phoneApproval.note, 300),
       } : i));
       patch.mockupUpdatedAt = now;
@@ -440,15 +505,19 @@ r.patch('/:slug', async (req, res) => {
   }
   // Files the client attaches when approving (their PO, final artwork…): only our own uploads.
   if (Array.isArray(b.approvalFiles)) {
-    patch.approvalFiles = b.approvalFiles
+    const given = b.approvalFiles
       .filter((f) => f && typeof f.url === 'string' && /^\/uploads\/[\w.-]+$/.test(f.url))
-      .slice(0, 5)
+      .slice(0, 25)
       .map((f) => ({ url: f.url, name: s(f.name || f.url.split('/').pop(), 120), at: new Date().toISOString() }));
+    // A client adds files; what they sent before stays.
+    const old = patch.approvalFiles || sc.approvalFiles || [];
+    const had = new Set(old.map((f) => f.url));
+    patch.approvalFiles = staff ? given : [...old, ...given.filter((f) => !had.has(f.url))].slice(-20);
   }
   // Direct client logo / artwork upload before or after approval, with explicit Owner final flag
   if (b.clientLogoUpload && typeof b.clientLogoUpload === 'object') {
     const uFiles = (Array.isArray(b.clientLogoUpload.files) ? b.clientLogoUpload.files : [])
-      .filter((f) => f && typeof f.url === 'string' && (/^\/uploads\/[\w.-]+$/.test(f.url) || /^https?:\/\//i.test(f.url)))
+      .filter((f) => f && typeof f.url === 'string' && (/^\/uploads\/[\w.-]+$/.test(f.url) || (staff && /^https?:\/\//i.test(f.url))))
       .slice(0, 6)
       .map((f) => ({
         url: f.url,
@@ -460,7 +529,7 @@ r.patch('/:slug', async (req, res) => {
       }));
     if (uFiles.length) {
       patch.clientLogos = [...uFiles, ...(sc.clientLogos || [])].slice(0, 20);
-      patch.approvalFiles = [...(sc.approvalFiles || []), ...uFiles].slice(-20);
+      patch.approvalFiles = [...(patch.approvalFiles || sc.approvalFiles || []), ...uFiles].slice(-20);
       patch.logoFinalForOwner = b.clientLogoUpload.finalForOwner === true;
       patch.logoUpdatedAt = new Date().toISOString();
       insert('activities', {
@@ -480,7 +549,7 @@ r.patch('/:slug', async (req, res) => {
   if (staff && typeof b.mockupsOff === 'boolean') patch.mockupsOff = b.mockupsOff;
   if (staff && typeof b.linkClosed === 'boolean') { patch.linkClosed = b.linkClosed; patch.linkClosedAt = b.linkClosed ? new Date().toISOString() : ''; }
   if (b.submitShortlist === true) patch.shortlistSubmittedAt = new Date().toISOString();
-  if (staff && 'priceList' in b) patch.priceList = PRICE_LIST_IDS.includes(b.priceList) ? b.priceList : '';
+  if (staff && 'priceList' in b) patch.priceList = isPriceList(b.priceList) ? b.priceList : '';
   if ('discountPct' in b) patch.discountPct = Math.max(0, Math.min(50, Number(b.discountPct) || 0));
   if (Array.isArray(b.productIds)) patch.productIds = b.productIds.map((x) => s(x, 60)).filter(Boolean);
   if (Array.isArray(b.giftBoxIds)) patch.giftBoxIds = b.giftBoxIds.map((x) => s(x, 60)).filter(Boolean);
@@ -514,17 +583,27 @@ r.patch('/:slug', async (req, res) => {
       mockupPlacement: i.mockupPlacement && typeof i.mockupPlacement === 'object' ? i.mockupPlacement : null,
       mockupNotNeeded: i.mockupNotNeeded === true,
       // Same product again as its own line (another colour, logo or branding), told apart by a label.
-      ...(s(i.lineLabel, 60) ? { lineLabel: s(i.lineLabel, 60) } : {}),
+      ...(s(i.lineLabel, 80) ? { lineLabel: s(i.lineLabel, 80) } : {}),
+      ...variantOf(i),
       ...(i.mockupApprovedVia ? { mockupApprovedVia: s(i.mockupApprovedVia, 20), mockupApprovedBy: s(i.mockupApprovedBy, 120) } : {}),
       clientUnit: i.clientUnit != null && Number.isFinite(Number(i.clientUnit)) ? Number(i.clientUnit) : undefined,
       ...lineEdits(i),
     })).filter((i) => i.productId);
-    // Line edits (own rate, name, GST, HSN, exact qty) are the team's: a client's save keeps what was there.
-    if (!staff) {
-      const before = new Map((sc.shortlist || []).map((l) => [`${l.productId}|${l.lineLabel || ''}`, l]));
+    const before = new Map((sc.shortlist || []).map((l) => [`${l.productId}|${l.lineLabel || ''}`, l]));
+    const was = (l) => before.get(`${l.productId}|${l.lineLabel || ''}`);
+    if (staff) {
+      // What this form doesn't know about (production steps, who prints it, final-logo flag) stays on the line.
       patch.shortlist = patch.shortlist.map((l) => {
-        const { unitOverride, nameOverride, gstOverride, hsnOverride, exactQty, ...rest } = l;
-        return { ...rest, ...lineEdits(before.get(`${l.productId}|${l.lineLabel || ''}`) || {}) };
+        const keep = Object.fromEntries(Object.entries(was(l) || {}).filter(([k]) => !LINE_FORM.has(k)));
+        if (keep.mockupDecidedAt && was(l).mockupUrl !== l.mockupUrl) delete keep.mockupDecidedAt;
+        return { ...keep, ...l };
+      });
+    } else {
+      // Prices, line edits and artwork status are the team's: a client's save only changes qty, options and notes.
+      patch.shortlist = patch.shortlist.filter((l) => was(l) || inBoard.has(l.productId)).map((l) => {
+        const o = was(l);
+        const mine = { qty: l.qty, selections: l.selections, brandingNote: l.brandingNote };
+        return o ? { ...o, ...mine } : { productId: l.productId, ...(l.variantId ? { variantId: l.variantId } : {}), ...mine, mockupUrl: '', mockupStatus: 'pending', mockupFeedback: '', mockupPlacement: null, ...(l.lineLabel ? { lineLabel: l.lineLabel } : {}) };
       });
     }
     const changed = patch.shortlist.some((i) => i.mockupStatus === 'changes' || i.mockupStatus === 'approved');
@@ -534,7 +613,7 @@ r.patch('/:slug', async (req, res) => {
   const prevStatus = sc.quoteStatus; // update() changes the stored object in place
   const updated = update('showcases', sc.id, patch);
   if (patch.quoteStatus === 'approved' && prevStatus !== 'approved') {
-    const hydrated = hydrateShowcase(updated, req.user);
+    const hydrated = hydrateShowcase(updated, staff);
     if (!col('leads').some((l) => l.showcaseId === sc.id) && !markLeadWon(updated, hydrated.quoteSummary.total)) {
       insert('leads', {
         name: updated.approvedBy || updated.clientName,
@@ -550,9 +629,9 @@ r.patch('/:slug', async (req, res) => {
       });
     }
   }
-  const hydratedOut = hydrateShowcase(updated, req.user);
+  const hydratedOut = hydrateShowcase(updated, staff);
   broadcastShowcaseUpdate(updated, hydratedOut);
-  res.json(hydratedOut);
+  res.json(viewFor(staff, hydratedOut));
 });
 
 r.post('/:slug/mockup', (req, res) => {
@@ -561,8 +640,9 @@ r.post('/:slug/mockup', (req, res) => {
     const sc = col('showcases').find((x) => x.slug === req.params.slug || x.id === req.params.slug);
     if (!sc) return res.status(404).json({ error: 'Showcase not found' });
 
-    const t = readTokenFromReq(req);
-    const staff = t && !(await isTokenRevoked(t.jti)) ? staffForToken(t) : null;
+    const staff = await staffOf(req);
+    if (sc.linkClosed && !staff) return res.status(410).json(CLOSED);
+    if (staff?.role === 'Production') return res.status(403).json({ error: 'The production floor can view mockups but not change them.' });
     const settings = getSettings();
     if (!staff && settings.clientMockups === false) {
       return res.status(403).json({ error: 'Client logo uploads are currently disabled by studio settings.' });
@@ -572,14 +652,14 @@ r.post('/:slug/mockup', (req, res) => {
     const productId = s(b.productId, 80);
     if (!productId) return res.status(400).json({ error: 'Select a product for the mockup.' });
     const prod = findById('products', productId);
-    if (!prod) return res.status(404).json({ error: 'Product not found' });
+    if (!prod || (!staff && !(sc.productIds || []).includes(productId) && !(sc.shortlist || []).some((l) => l.productId === productId))) return res.status(404).json({ error: 'Product not found' });
 
     let mockupUrl = '';
     if (req.file?.buffer) {
       const saved = saveSafeMockupBuffer(req.file.buffer, req.file.originalname);
       if (!saved) return res.status(400).json({ error: 'Only valid PNG, JPG, or WEBP mockup images are allowed.' });
       mockupUrl = saved;
-    } else if (typeof b.mockupUrl === 'string' && b.mockupUrl.trim()) {
+    } else if (typeof b.mockupUrl === 'string' && (staff ? b.mockupUrl.trim() : /^\/uploads\/[\w.-]+$/.test(b.mockupUrl))) {
       mockupUrl = s(b.mockupUrl, 500);
     } else {
       return res.status(400).json({ error: 'Render and attach a PNG/JPG/WEBP mockup image.' });
@@ -599,10 +679,9 @@ r.post('/:slug/mockup', (req, res) => {
     const finalForOwner = b.finalForOwner === true || b.finalForOwner === 'true';
     const mockupFinalStatus = finalForOwner ? 'final_for_owner' : 'in_process_draft';
     const currentList = Array.isArray(sc.shortlist) ? [...sc.shortlist] : [];
-    const idx = currentList.findIndex((x) => x.productId === productId);
-    if (idx >= 0) {
-      currentList[idx] = {
-        ...currentList[idx],
+    if (currentList.some((x) => x.productId === productId)) {
+      for (const [idx, line] of currentList.entries()) if (line.productId === productId) currentList[idx] = {
+        ...line,
         mockupUrl,
         mockupStatus: staff ? 'pending' : 'client_design',
         mockupPlacement: placement,
@@ -650,14 +729,14 @@ r.post('/:slug/mockup', (req, res) => {
       by: clientActor,
       at: new Date().toISOString(),
     });
-    const hydratedMock = hydrateShowcase(updated, req.user);
+    const hydratedMock = hydrateShowcase(updated, staff);
     broadcastShowcaseUpdate(updated, hydratedMock);
 
     res.status(201).json({
       ok: true,
       mockupUrl,
       mockup: mockupRow,
-      showcase: hydratedMock,
+      showcase: viewFor(staff, hydratedMock),
     });
   });
 });
@@ -674,11 +753,11 @@ const giftProduct = (id) => { const p = findById('products', id); return p && p.
 function giftBoxPublic(box) {
   return {
     id: box.id, name: box.name, tag: box.tag || '', description: box.description || '', minQty: Math.max(1, Number(box.minQty) || 1),
-    basePackaging: Number(box.basePackaging) || 0, photos: box.photos || [],
+    basePackaging: Number(box.basePackaging) || 0, photos: clientPhotos(box.photos),
     budgetPerBox: Math.max(0, Number(box.budgetPerBox) || 0), maxItems: Math.max(0, Math.floor(Number(box.maxItems) || 0)),
     slots: (box.slots || []).map((s, i) => ({
       index: i, label: s.label || `Item ${i + 1}`, required: s.required !== false, maxPick: Math.max(1, Number(s.maxPick) || 1),
-      products: (s.productIds || []).map(giftProduct).filter(Boolean).map((p) => ({ id: p.id, name: p.name, image: (p.images || [])[0] || '', price: unitPrice(p, Math.max(1, Number(box.minQty) || 1)) })),
+      products: (s.productIds || []).map(giftProduct).filter(Boolean).map((p) => ({ id: p.id, name: p.name, image: clientPhoto((p.images || [])[0] || ''), price: unitPrice(p, Math.max(1, Number(box.minQty) || 1)) })),
     })),
   };
 }
@@ -713,7 +792,7 @@ r.post('/gift-box/:id/build', rateLimit({ tier: 'giftBuild', windowMs: 10 * 60e3
   else insert('leads', {
     name, contactName: name, company: build.company, phone, email, source: 'Gift box builder', stage: 'new', temperature: 'hot', value: calc.total,
     requirement: `${calc.qty} × ${box.name} (${summary})`, tags: ['gift box'], giftBuildId: build.id,
-    message: `Built ${box.name}: ${summary}. ${calc.qty} boxes at ₹${calc.perBox} each.${build.note ? ` Note: ${build.note}` : ''}`,
+    message: `Built ${box.name}: ${summary}. ${calc.qty} boxes at ${moneyText(calc.perBox)} each.${build.note ? ` Note: ${build.note}` : ''}`,
   });
   res.json({ ok: true, number: build.number, perBox: calc.perBox, total: calc.total });
 });

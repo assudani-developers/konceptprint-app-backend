@@ -171,10 +171,12 @@ test('Showkase-style workspace features', { skip: SKIP_REASON }, async (t) => {
     assert.equal((await call('PUT', '/api/workspace/settings', { storeName: 'Hacked' }, reg.token)).status, 403);
 
     const sc = (await call('POST', '/api/showcases', { clientName: 'Neha', company: 'Wipro' }, owner)).body;
-    const client = (await call('PATCH', `/api/showcases/${sc.slug}`, { discountPct: 50, title: 'free', quoteStatus: 'approved', approvedBy: 'Neha' })).body;
+    const tried = await call('PATCH', `/api/showcases/${sc.slug}`, { discountPct: 50, title: 'free', quoteStatus: 'approved', approvedBy: 'Neha' });
+    assert.equal(tried.status, 409);
+    const client = (await call('GET', `/api/showcases/${sc.slug}`)).body;
     assert.equal(client.discountPct, 0);
     assert.notEqual(client.title, 'free');
-    assert.equal(client.quoteStatus, 'approved');
+    assert.equal(client.quoteStatus, 'draft', 'a client cannot approve a quote that was never sent');
   });
 
   await t.test('team access: nobody gets in by typing a team or owner email; the owner can approve; a new password ends old logins', async () => {
@@ -307,10 +309,13 @@ test('Showkase-style workspace features', { skip: SKIP_REASON }, async (t) => {
     assert.equal(q.approvalNote, 'Deliver to reception');
     // After approval the client can still send files / a note, approve mockups, and their time on the link is counted.
     q = (await call('PATCH', `/api/showcases/${sc.slug}`, { clientRequest: { message: 'Logo attached', files: [{ url: '/uploads/logo-x.png', name: 'logo.png' }, { url: '/etc/passwd', name: 'x' }] } })).body;
+    assert.equal(q.clientRequests, undefined, 'team notes stay out of the client JSON');
+    q = (await call('GET', `/api/showcases/${sc.slug}`, null, owner)).body;
     assert.equal(q.clientRequests[0].message, 'Logo attached');
     assert.deepEqual(q.clientRequests[0].files.map((f) => f.name), ['logo.png']);
     assert.ok(q.approvalFiles.some((f) => f.name === 'logo.png'));
     q = (await call('PATCH', `/api/showcases/${sc.slug}`, { addSeconds: 500 })).body;
+    q = (await call('GET', `/api/showcases/${sc.slug}`, null, owner)).body;
     assert.equal(q.secondsSpent, 60);
     q = (await call('PATCH', `/api/showcases/${sc.slug}`, { seenIds: [q.products[0].id, 'not-on-board'] })).body;
     assert.deepEqual(q.seenIds, [q.products[0].id]);

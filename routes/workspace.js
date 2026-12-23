@@ -29,7 +29,17 @@ import { randomBytes } from 'crypto';
 import { unitPrice } from '../lib/pricing.js';
 import { cleanRule, dealsFor, discountRules, withDeals } from '../lib/deals.js';
 import { vendorsOf, vendorsOut, vendorPatch, vendorLine, linkVendor, unlinkVendor, supplierByName } from '../lib/vendors.js';
-import { withPriceList, catIdsOf, inCategory, normCatIds, cleanPriceLists, isUnlimited, PRICE_LISTS } from '../lib/productCats.js';
+import { withPriceList, catIdsOf, inCategory, normCatIds, cleanPriceLists, isUnlimited, allPriceLists, cleanCustomLists, isPriceList } from '../lib/productCats.js';
+import { publicShowcase } from '../lib/showcaseAccess.js';
+import { stockOn, moveVariants, takeForDispatch, putBack, sentPerLine } from '../lib/stock.js';
+import { variantById, variantUnit } from '../lib/variants.js';
+import { isLimited } from '../lib/roles.js';
+import { allFiles, keepBuffer, linkProducts } from '../lib/files.js';
+import { drivePhotos } from '../lib/drivePhotos.js';
+import { insights } from '../lib/insights.js';
+import { readGstin } from '../lib/gstin.js';
+import { moneyText } from '../lib/money.js';
+import { waWeb, cleanPhone } from '../services/waWebClient.js';
 
 const ocrUpload = multer({
   storage: multer.memoryStorage(),
@@ -454,10 +464,12 @@ function settingsPayload(s) {
     quoteValidityDays: s.quoteValidityDays ?? 7,
     quoteTerms: s.quoteTerms || '',
     roundOff: s.roundOff !== false,
-    trackStock: !!s.trackStock,
-    productionTracking: !!s.productionTracking,
+    trackStock: s.trackStock !== false,
+    productionTracking: s.productionTracking !== false,
     samplePickupDays: s.samplePickupDays ?? 15,
     sampleOverdueDays: s.sampleOverdueDays ?? 3,
+    sampleLimit: Math.max(0, Math.floor(num(s.sampleLimit, 0))),
+    customPriceLists: Array.isArray(s.customPriceLists) ? s.customPriceLists : [],
     dailySummary: !!s.dailySummary,
     dailySummaryTo: s.dailySummaryTo || '',
     combineVariantsForSlabs: s.combineVariantsForSlabs !== false,
@@ -513,7 +525,7 @@ r.get('/', optionalUser, (req, res) => {
     dispatches: col('dispatches').map(dispatchOut),
     samples: col('samples').map(sampleOut),
     suppliers: managers ? col('suppliers').map(supplierOut) : [],
-    priceLists: PRICE_LISTS,
+    priceLists: allPriceLists(),
     purchaseOrders: managers ? col('purchaseOrders').map(poOut) : [],
     jobWork: managers ? col('jobWork').map(jobOut) : [],
     catalogueLinks: col('catalogueLinks').map(linkOut),
@@ -713,6 +725,7 @@ r.post('/leads/import/read', (req, res) => {
   ocrUpload.single('file')(req, res, (uploadErr) => {
     if (uploadErr) return res.status(400).json({ error: uploadErr.message || 'File upload failed.' });
     if (!req.file?.buffer) return res.status(400).json({ error: 'Choose an Excel (.xlsx) or CSV file.' });
+    keepBuffer(req.file.buffer, req.file.originalname || 'enquiries.xlsx', { by: staffName(req), source: 'lead_import' });
     let rows;
     try { rows = readSheet(req.file.buffer, req.file.originalname || ''); } catch (e) { return res.status(400).json({ error: e.message || 'Could not read that file.' }); }
     rows = rows.filter((r) => r.some((c) => String(c).trim()));
@@ -945,7 +958,7 @@ function invoiceReport(q = {}) {
 
 r.get('/payments', (req, res) => res.json(req.query.period || req.query.kind || req.query.status ? invoiceReport(req.query) : col('payments').map(invoiceOut)));
 r.get('/payments/report', (req, res) => res.json(invoiceReport(req.query)));
-r.put('/invoice-series', (req, res) => {
+r.put('/invoice-series', requireManager, (req, res) => {
   const patch = {};
   if (req.body.gstBillPrefix != null) patch.gstBillPrefix = str(req.body.gstBillPrefix, 20) || 'GST-';
   if (req.body.gstBillNextNumber != null) {
@@ -997,9 +1010,11 @@ r.post('/payments', async (req, res, next) => {
       const p = productId ? findById('products', productId) : null;
       if (productId && !p) return res.status(400).json({ error: 'One of the selected products does not exist.' });
       if (qty <= 0) return res.status(400).json({ error: 'Item quantity must be at least 1.' });
+      const v = p ? variantById(p, str(it.variantId, 60)) : null;
       cleanItems.push({
         productId: p?.id || '',
-        name: str(it.name || p?.name || 'Item', 160),
+        ...(v ? { variantId: v.id } : {}),
+        name: str(it.name || (v ? `${p.name} — ${v.name}` : p?.name) || 'Item', 160),
         qty,
         unitPrice,
         total: round2(qty * unitPrice),
@@ -1017,8 +1032,8 @@ r.post('/payments', async (req, res, next) => {
       ? cleanItems.filter((x) => {
           if (!x.productId) return false;
           const p = findById('products', x.productId);
-          return !!p?.trackStock;
-        }).map((x) => ({ productId: x.productId, name: x.name, qty: x.qty, taxType: billingMode }))
+          return stockOn(p);
+        }).map((x) => ({ productId: x.productId, variantId: x.variantId || '', name: x.name, qty: x.qty, taxType: billingMode }))
       : [];
 
     if (trackedLines.length) {
@@ -1029,6 +1044,7 @@ r.post('/payments', async (req, res, next) => {
       } catch (err) {
         return res.status(err.status || 409).json({ error: err.message });
       }
+      moveVariants(trackedLines, -1);
     }
 
     const customNo = str(req.body.invoiceNumber, 40);
@@ -1090,7 +1106,7 @@ r.post('/payments', async (req, res, next) => {
     if (row.showcaseSlug || row.showcaseId) {
       const scMatch = col('showcases').find((s) => s.id === row.showcaseId || s.slug === row.showcaseSlug);
       if (scMatch) {
-        emitRealtime(`showcase:${scMatch.slug}`, 'showcase:updated', { showcase: hydrateShowcase(scMatch, null) });
+        emitRealtime(`showcase:${scMatch.slug}`, 'showcase:updated', { showcase: publicShowcase(hydrateShowcase(scMatch, null)) });
         emitRealtime('workspace', 'showcase:updated', { id: scMatch.id, slug: scMatch.slug });
       }
     }
@@ -1220,6 +1236,7 @@ r.patch('/payments/:id', async (req, res, next) => {
             at: new Date().toISOString(),
           });
         }
+        moveVariants(inv.items, 1);
         patch.stockRestored = true;
       }
     } else if (req.body.status === 'active') patch.status = 'active';
@@ -1303,24 +1320,32 @@ r.post('/print-link', async (req, res) => {
 r.post('/dispatches', (req, res) => {
   const clientName = str(req.body.clientName, 120);
   if (!clientName) return res.status(400).json({ error: 'Client name is required' });
-  let items = Array.isArray(req.body.items) ? req.body.items.slice(0, 60).map((i) => ({ productId: str(i.productId, 60), name: str(i.name, 160), qty: Math.max(0, Math.floor(num(i.qty, 0))) })).filter((i) => i.qty > 0) : [];
+  let items = Array.isArray(req.body.items) ? req.body.items.slice(0, 60).map((i) => ({ productId: str(i.productId, 60), ...(str(i.variantId, 60) ? { variantId: str(i.variantId, 60) } : {}), name: str(i.name, 160), qty: Math.max(0, Math.floor(num(i.qty, 0))) })).filter((i) => i.qty > 0) : [];
   // Dispatch from a confirmed order with nothing picked: send everything left (Showkase default).
   const orderRef = str(req.body.orderRef, 60);
   if (orderRef.startsWith('sc-') && !items.length && req.body.qtyDispatched == null) {
     const sc = findById('showcases', orderRef.slice(3));
     if (sc) {
-      const sent = {};
-      for (const d of col('dispatches').filter((x) => x.orderRef === orderRef && dispatchStatus(x.status) !== 'cancelled')) for (const it of d.items || []) sent[it.productId] = num(sent[it.productId]) + num(it.qty);
-      items = (sc.shortlist || []).map((l) => {
-        const left = Math.max(0, Math.floor(num(l.qty, 0)) - num(sent[l.productId]));
-        sent[l.productId] = Math.max(0, num(sent[l.productId]) - Math.floor(num(l.qty, 0)));
-        return { productId: l.productId, name: findById('products', l.productId)?.name || '', qty: left };
+      const sent = sentPerLine(sc.id, sc.shortlist || []);
+      items = (sc.shortlist || []).map((l, i) => {
+        const p = findById('products', l.productId);
+        const v = variantById(p, l.variantId);
+        return { productId: l.productId, ...(v ? { variantId: v.id } : {}), name: `${p?.name || ''}${v ? ` — ${v.name}` : ''}`, qty: Math.max(0, Math.floor(num(l.qty, 0)) - sent[i]) };
       }).filter((i) => i.qty > 0);
       if (!items.length) return res.status(400).json({ error: 'Everything on this order has already been sent.' });
     }
   }
+  const warnings = items.map((i) => ({ i, p: i.productId ? findById('products', i.productId) : null }))
+    .filter(({ i, p }) => stockOn(p) && num(p.stock, 0) < i.qty)
+    .map(({ i, p }) => `${p.name}: only ${num(p.stock, 0)} in stock, sending ${i.qty}. Stock will show 0.`);
+  const challanNumber = str(req.body.challanNumber || code('DC'), 40);
+  // Order goods leave the shelf here. A direct bill made for the same order has taken them already.
+  const order = orderRef.startsWith('sc-') ? findById('showcases', orderRef.slice(3)) : null;
+  const billed = !!order && col('payments').some((p) => p.stockDeducted && !p.stockRestored && p.orderNumber && p.orderNumber === order.number);
+  const stockTaken = order && !billed ? takeForDispatch(items, { ref: challanNumber, customer: clientName, by: staffName(req) }) : [];
   const row = insert('dispatches', {
-    challanNumber: str(req.body.challanNumber || code('DC'), 40),
+    challanNumber,
+    stockTaken,
     orderNumber: str(req.body.orderNumber, 40),
     orderRef: str(req.body.orderRef, 60),
     clientName,
@@ -1347,10 +1372,6 @@ r.post('/dispatches', (req, res) => {
   });
   syncOrderDispatch(row.orderRef);
   logActivity('Dispatch created', `${row.qtyDispatched} pcs`, row.challanNumber, clientName, staffName(req));
-  // Sending more than is in stock is allowed, with a warning (Stock will go negative).
-  const warnings = items.map((i) => ({ i, p: i.productId ? findById('products', i.productId) : null }))
-    .filter(({ i, p }) => p && getSettings().trackStock !== false && p.trackStock && num(p.stock, 0) < i.qty)
-    .map(({ i, p }) => `${p.name}: only ${num(p.stock, 0)} in stock. Stock will go negative.`);
   res.json({ ...dispatchOut(row), warnings });
 });
 r.patch('/dispatches/:id', (req, res) => {
@@ -1365,7 +1386,12 @@ r.patch('/dispatches/:id', (req, res) => {
       patch.receivedBy = str(req.body.receivedBy, 120);
     }
     if (patch.status === 'cancelled' && dispatchStatus(cur.status) === 'delivered') return res.status(400).json({ error: 'A delivered dispatch can\'t be cancelled.' });
-    if (patch.status === 'cancelled') patch.cancelledAt = new Date().toISOString();
+    if (cur.status === 'cancelled' && patch.status !== 'cancelled') return res.status(400).json({ error: 'This dispatch is cancelled. Make a new one.' });
+    if (patch.status === 'cancelled' && cur.status !== 'cancelled') {
+      patch.cancelledAt = new Date().toISOString();
+      putBack(cur.stockTaken, { ref: cur.challanNumber, customer: cur.clientName, by: staffName(req) });
+      patch.stockTaken = [];
+    }
   }
   for (const [k, n] of [['awb', 60], ['courier', 60], ['trackingUrl', 300], ['notes', 400], ['contactName', 120], ['contactPhone', 30], ['address', 400], ['ewayBill', 30], ['reference', 80], ['weight', 30], ['expectedBy', 10], ['vehicleNumber', 20]]) if (req.body[k] != null) patch[k] = str(req.body[k], n);
   if (typeof req.body.showToClient === 'boolean') patch.showToClient = req.body.showToClient;
@@ -1419,6 +1445,16 @@ r.post('/samples', (req, res) => {
   const kind = SAMPLE_KINDS.includes(req.body.kind) ? req.body.kind : 'returnable';
   const returnable = kind === 'returnable' || kind === 'deposit';
   const givenBy = str(req.body.givenBy, 80) || staffName(req);
+  const limit = Math.floor(num(getSettings().sampleLimit, 0));
+  if (limit > 0 && returnable) {
+    const phone = last10(str(req.body.phone, 30));
+    const same = (x) => (req.body.customerId && x.customerId === req.body.customerId) || (phone.length === 10 && last10(x.phone || x.clientPhone || '') === phone) || String(x.clientName || '').toLowerCase() === clientName.toLowerCase();
+    const out = col('samples').filter((x) => sampleOut(x).status === 'out' && same(x)).reduce((a, x) => a + num(x.qty, 1), 0);
+    const more = rawItems.filter((it) => str(it.productName, 120)).reduce((a, it) => a + Math.max(1, num(it.qty, 1)), 0);
+    if (out + more > limit && !(req.body.allowOverLimit === true && canSeeCosts(req.staff))) {
+      return res.status(409).json({ error: `${clientName} already has ${out} sample${out === 1 ? '' : 's'}. The limit is ${limit} per client.${canSeeCosts(req.staff) ? '' : ' Ask a manager to allow more.'}`, overLimit: true, canAllow: canSeeCosts(req.staff) });
+    }
+  }
   const returnHow = returnable && ['we_collect', 'client_sends', 'courier'].includes(req.body.returnHow) ? req.body.returnHow : returnable ? 'we_collect' : '';
 
   const created = [];
@@ -1623,7 +1659,9 @@ r.post('/products', optionalUser, (req, res) => {
   const result = buildNewProduct(body);
   if (result.error) return res.status(400).json({ error: result.error });
 
-  const product = insert('products', result.product);
+  const fileId = findById('files', str(body.sourceFileId, 60))?.id || '';
+  const product = insert('products', { ...result.product, ...(fileId ? { sourceFileId: fileId } : {}) });
+  linkProducts(fileId, [product.id]);
   if (product.trackStock && product.gstStock > 0) {
     insert('stockMoves', {
       item: product.name,
@@ -1666,7 +1704,9 @@ r.post('/products/import', optionalUser, (req, res) => {
   const result = buildProductBatch(req.body?.products);
   if (result.error) return res.status(400).json({ error: result.error });
 
-  const created = result.products.map((product) => insert('products', product));
+  const fileId = findById('files', str(req.body?.sourceFileId, 60))?.id || '';
+  const created = result.products.map((product) => insert('products', { ...product, ...(fileId ? { sourceFileId: fileId } : {}) }));
+  linkProducts(fileId, created.map((p) => p.id));
   for (const product of created) {
     if (product.trackStock && product.stock > 0) {
       insert('stockMoves', {
@@ -1811,9 +1851,13 @@ r.post('/products/ocr-parse', (req, res, next) => {
         categories,
         fallbackCategoryId: str(req.body?.categoryId, 80),
       });
-      if (result.error) return res.status(400).json({ error: result.error });
+      const supplier = canSeeCosts(req.staff) ? findById('suppliers', str(req.body?.supplierId, 60)) : null;
+      const kept = keepBuffer(req.file.buffer, req.file.originalname || 'catalogue.pdf', { by: staffName(req), source: 'catalogue_import', note: supplier?.name || '' });
+      if (result.error) return res.status(400).json({ error: result.error, fileUrl: kept.url });
       res.json({
         ok: true,
+        fileId: kept.id,
+        fileUrl: kept.url,
         method: result.method,
         rawText: result.rawText,
         items: result.items,
@@ -1828,6 +1872,33 @@ r.post('/products/ocr-parse', (req, res, next) => {
     }
   });
 });
+
+// Product photos from a shared Google Drive file or folder.
+r.post('/products/drive-photos', async (req, res, next) => {
+  try {
+    const out = await drivePhotos(req.body?.url, staffName(req));
+    if (out.error) return res.status(400).json(out);
+    res.json(out);
+  } catch (err) { if (err?.name === 'TimeoutError') return res.status(504).json({ error: 'Google Drive did not answer. Please try again.' }); next(err); }
+});
+
+// ---- Files: everything uploaded, imported or sent by a client ----
+r.get('/files', (req, res) => {
+  // Supplier bills and price catalogues stay with managers; papers with prices or contacts stay away from the two narrow roles.
+  const buying = /^(Supplier|Purchase order|Stock bill):/;
+  const priced = /^(Client PO|Bill|Dispatch|Job work|WhatsApp|Lead|Enquiry):/;
+  const cost = canSeeCosts(req.staff);
+  const narrow = isLimited(req.staff);
+  const allow = (f) => cost || (f.source !== 'catalogue_import' && !(f.used.length && f.used.every((u) => buying.test(u)))
+    && (!narrow || (['image', 'design'].includes(f.kind) && f.source !== 'lead_import' && !f.used.some((u) => buying.test(u) || priced.test(u)))));
+  const out = allFiles({ q: str(req.query.q, 80), kind: str(req.query.kind, 12), allow });
+  // Supplier names stay with managers.
+  if (!canSeeCosts(req.staff)) out.files = out.files.map((f) => ({ ...f, used: f.used.filter((u) => !buying.test(u)) }));
+  res.json(out);
+});
+
+r.get('/gstin/:gstin', (req, res) => res.json(readGstin(req.params.gstin)));
+r.get('/reports/insights', (req, res) => res.json(insights({ days: [30, 60, 90, 180].includes(Number(req.query.days)) ? Number(req.query.days) : 90 })));
 
 // ---- Gift Boxes ----
 r.get('/gift-boxes', (_req, res) => res.json(col('giftBoxes')));
@@ -2068,6 +2139,34 @@ r.patch('/suppliers/:id', requireManager, (req, res) => {
   logActivity('Supplier updated', row.name, '', '', staffName(req));
   res.json(supplierOut(row));
 });
+// Ask a supplier on WhatsApp what they have, and note the answer.
+r.post('/suppliers/:id/ask-stock', requireManager, async (req, res, next) => {
+  try {
+    const sup = findById('suppliers', req.params.id);
+    if (!sup) return res.status(404).json({ error: 'Vendor not found' });
+    const lines = (Array.isArray(req.body?.items) ? req.body.items : []).slice(0, 60).map((i) => ({ p: findById('products', str(i?.productId, 80)), qty: Math.floor(num(i?.qty, 0)) })).filter((x) => x.p);
+    const text = str(req.body?.text, 3000) || [`Hello ${sup.contactName || sup.name},`, 'Please tell me what you have in stock today:', ...lines.map((x, i) => `${i + 1}. ${x.p.name}${x.p.model ? ` (${x.p.model})` : ''}${x.qty > 0 ? ` — need ${x.qty}` : ''}`), `— ${getSettings().workspaceName || getSettings().storeName || ''}`].join('\n');
+    if (!lines.length && !req.body?.text) return res.status(400).json({ error: 'Pick at least one product.' });
+    const phone = cleanPhone(sup.whatsapp || sup.phone || '');
+    if (phone.length < 10) return res.status(400).json({ error: `Add a WhatsApp number for ${sup.name} first.` });
+    if (req.body?.preview === true) return res.json({ text, phone });
+    const live = waWeb.getStatus().status === 'connected';
+    const sent = live ? await waWeb.sendText(phone, text) : { success: false };
+    if (live && !sent.success) return res.status(400).json({ error: sent.error || 'The message could not be sent.' });
+    update('suppliers', sup.id, { stockAskedAt: new Date().toISOString() });
+    logActivity('Stock asked', `${lines.length} products`, '', sup.name, staffName(req));
+    res.json({ sent: live, text, phone, ...(live ? {} : { fallbackUrl: `https://wa.me/${phone}?text=${encodeURIComponent(text)}` }) });
+  } catch (err) { next(err); }
+});
+r.post('/suppliers/:id/stock-answer', requireManager, (req, res) => {
+  const sup = findById('suppliers', req.params.id);
+  const p = findById('products', str(req.body?.productId, 80));
+  if (!sup || !p) return res.status(404).json({ error: 'Vendor or product not found' });
+  const pieces = Number(req.body?.pieces);
+  if (!Number.isInteger(pieces) || pieces < 0) return res.status(400).json({ error: 'Enter how many pieces they have (0 for none).' });
+  const answer = { id: code('SA'), productId: p.id, productName: p.name, pieces, note: str(req.body?.note, 200), at: isoOrEmpty(req.body?.date) || new Date().toISOString(), by: staffName(req) };
+  res.json({ supplier: supplierOut(update('suppliers', sup.id, { stockAnswers: [answer, ...(sup.stockAnswers || [])].slice(0, 300) })), answer });
+});
 r.delete('/suppliers/:id', requireManager, (req, res) => {
   const cur = findById('suppliers', req.params.id);
   if (!cur) return res.status(404).json({ error: 'Supplier not found' });
@@ -2119,6 +2218,7 @@ r.post('/purchase-orders', requireManager, async (req, res, next) => {
     gstAmount += lineGst;
     return {
       productId: str(it.productId, 60),
+      ...(str(it.variantId, 60) ? { variantId: str(it.variantId, 60) } : {}),
       itemName: str(it.itemName, 160),
       spec: str(it.spec, 160),
       qty,
@@ -2162,7 +2262,7 @@ r.post('/purchase-orders', requireManager, async (req, res, next) => {
   }
 });
 // Goods in: raises product stock in With-GST or Without-GST bucket and writes a ledger line.
-function creditStock({ productId, itemName, qty, taxType = 'gst', ref, customer, by, unitCost = null, reason = 'Purchase received' }) {
+function creditStock({ productId, variantId = '', itemName, qty, taxType = 'gst', ref, customer, by, unitCost = null, reason = 'Purchase received' }) {
   const mode = normTaxType(taxType);
   const p = productId ? findById('products', productId) : null;
   let nextGst = mode === 'gst' ? qty : 0;
@@ -2175,7 +2275,8 @@ function creditStock({ productId, itemName, qty, taxType = 'gst', ref, customer,
     nextNonGst = mode === 'non_gst' ? curNonGst + qty : curNonGst;
     balance = nextGst + nextNonGst;
     const upd = update('products', p.id, { gstStock: nextGst, nonGstStock: nextNonGst, stock: balance, trackStock: true });
-    upsertRowDirect('products', upd).catch(() => {});
+    if (variantId) moveVariants([{ productId: p.id, variantId, qty }], 1);
+    upsertRowDirect('products', variantId ? findById('products', p.id) : upd).catch(() => {});
   }
   return insert('stockMoves', {
     item: itemName || p?.name || 'Item',
@@ -2232,17 +2333,17 @@ r.post('/purchase-orders/:id/receive', requireManager, (req, res) => {
     items[i].receivedGstQty = num(items[i].receivedGstQty, 0) + lineGst;
     items[i].receivedNonGstQty = num(items[i].receivedNonGstQty, 0) + lineNonGst;
     if (rej) items[i].rejectedQty = num(items[i].rejectedQty, 0) + rej;
-    got.push({ index: i, qty: q, gstQty: lineGst, nonGstQty: lineNonGst, rejected: rej, itemName: items[i].itemName, productId: items[i].productId });
+    got.push({ index: i, qty: q, gstQty: lineGst, nonGstQty: lineNonGst, rejected: rej, itemName: items[i].itemName, productId: items[i].productId, variantId: items[i].variantId || '' });
   }
   if (!got.length) return res.status(400).json({ error: 'Enter how many pieces came in.' });
   const at = isoOrEmpty(req.body.date) || new Date().toISOString();
   for (const g of got.filter((x) => x.qty > 0)) {
-    if (g.gstQty > 0) creditStock({ productId: g.productId, itemName: g.itemName, qty: g.gstQty, taxType: 'gst', ref: po.number, customer: po.supplierName, by: staffName(req), reason: 'Purchase received (With GST)' });
-    if (g.nonGstQty > 0) creditStock({ productId: g.productId, itemName: g.itemName, qty: g.nonGstQty, taxType: 'non_gst', ref: po.number, customer: po.supplierName, by: staffName(req), reason: 'Purchase received (Without GST)' });
+    if (g.gstQty > 0) creditStock({ productId: g.productId, variantId: g.variantId, itemName: g.itemName, qty: g.gstQty, taxType: 'gst', ref: po.number, customer: po.supplierName, by: staffName(req), reason: 'Purchase received (With GST)' });
+    if (g.nonGstQty > 0) creditStock({ productId: g.productId, variantId: g.variantId, itemName: g.itemName, qty: g.nonGstQty, taxType: 'non_gst', ref: po.number, customer: po.supplierName, by: staffName(req), reason: 'Purchase received (Without GST)' });
   }
   const hasBoth = got.some((x) => x.gstQty > 0) && got.some((x) => x.nonGstQty > 0);
   const mode = hasBoth ? 'mixed' : (got.every((x) => x.nonGstQty > 0 && x.gstQty === 0) ? 'non_gst' : defaultMode);
-  const updated = update('purchaseOrders', po.id, { taxType: mode, items, deliveries: [{ id: code('GRN'), at, taxType: mode, lines: got, billNumber: str(req.body.billNumber, 60), note: str(req.body.note, 300), by: staffName(req) }, ...(po.deliveries || [])].slice(0, 100) });
+  const updated = update('purchaseOrders', po.id, { taxType: mode, items, deliveries: [{ id: code('GRN'), at, taxType: mode, lines: got, billNumber: str(req.body.billNumber, 60), ...(/^(\/?(uploads|api\/uploads)\/|https:\/\/)/.test(String(req.body.billUrl || '')) ? { billUrl: str(req.body.billUrl, 500) } : {}), note: str(req.body.note, 300), by: staffName(req) }, ...(po.deliveries || [])].slice(0, 100) });
   const out = poOut(updated);
   update('purchaseOrders', po.id, { status: out.status });
   logActivity('Goods received', got.map((g) => `${g.qty} × ${g.itemName}`).join(', '), po.number, po.supplierName, staffName(req));
@@ -2292,7 +2393,7 @@ r.patch('/purchase-orders/:id', requireManager, async (req, res, next) => {
       const cur = poOut({ ...po, status: 'open' });
       items = cur.items.map((it) => {
         const left = num(it.qty, 0) - num(it.receivedQty, 0);
-        if (left > 0) creditStock({ productId: it.productId, itemName: it.itemName || po.itemsSummary, qty: left, taxType: po.taxType || 'gst', ref: po.number, customer: po.supplierName, by: staffName(req) });
+        if (left > 0) creditStock({ productId: it.productId, variantId: it.variantId, itemName: it.itemName || po.itemsSummary, qty: left, taxType: po.taxType || 'gst', ref: po.number, customer: po.supplierName, by: staffName(req) });
         return { ...it, receivedQty: num(it.qty, 0) };
       });
       logActivity('PO received', po.itemsSummary || po.number, po.number, po.supplierName, staffName(req));
@@ -2311,7 +2412,7 @@ r.patch('/purchase-orders/:id', requireManager, async (req, res, next) => {
 });
 
 // ---- Team ----
-const roleOf = (v) => WORKSPACE_ROLES.find((r) => r.toLowerCase() === String(v || '').toLowerCase()) || 'Sales';
+const roleOf = (v) => (/^production/i.test(String(v || '')) ? 'Production' : WORKSPACE_ROLES.find((r) => r.toLowerCase() === String(v || '').toLowerCase()) || 'Sales');
 function ownerOrAdmin(req, res, next) {
   if (!['Owner', 'Admin'].includes(req.staff?.role)) return res.status(403).json({ error: 'Only the owner or an admin can change this.' });
   next();
@@ -2375,11 +2476,12 @@ r.put('/settings', ownerOrAdmin, (req, res) => {
   for (const k of ['retailEnabled', 'cgstSgst', 'roundOff', 'trackStock', 'productionTracking', 'combineVariantsForSlabs', 'watermarkPhotos', 'clientMockups', 'designersSeeContact', 'requireTwoFactor', 'dailySummary']) {
     if (typeof req.body[k] === 'boolean') patch[k] = req.body[k];
   }
-  for (const k of ['businessDiscount', 'resellerDiscount', 'gstRate', 'quoteValidityDays', 'samplePickupDays', 'sampleOverdueDays', 'paymentDueDays', 'gstBillNextNumber', 'nonGstBillNextNumber', 'smtpPort']) {
+  for (const k of ['businessDiscount', 'resellerDiscount', 'gstRate', 'quoteValidityDays', 'samplePickupDays', 'sampleOverdueDays', 'sampleLimit', 'paymentDueDays', 'gstBillNextNumber', 'nonGstBillNextNumber', 'smtpPort']) {
     if (req.body[k] != null) patch[k] = num(req.body[k], 0);
   }
   if (patch.gstBillNextNumber != null) patch.gstBillNextNumber = Math.max(1, Math.floor(patch.gstBillNextNumber));
   if (patch.nonGstBillNextNumber != null) patch.nonGstBillNextNumber = Math.max(1, Math.floor(patch.nonGstBillNextNumber));
+  if (Array.isArray(req.body.customPriceLists)) patch.customPriceLists = cleanCustomLists(req.body.customPriceLists);
   if (Array.isArray(req.body.variantOptions)) patch.variantOptions = req.body.variantOptions.slice(0, 20);
   if (Array.isArray(req.body.brandingMethods)) patch.brandingMethods = req.body.brandingMethods.map((x) => str(x, 60)).filter(Boolean).slice(0, 30);
 
@@ -2388,7 +2490,7 @@ r.put('/settings', ownerOrAdmin, (req, res) => {
 });
 
 // ---- RBAC Matrix, Error Tracker & Backup ----
-r.get('/roles', async (_req, res, next) => {
+r.get('/roles', ownerOrAdmin, async (_req, res, next) => {
   try {
     res.json(await getRolesMatrix());
   } catch (err) {
@@ -2396,7 +2498,7 @@ r.get('/roles', async (_req, res, next) => {
   }
 });
 
-r.get('/errors', async (_req, res, next) => {
+r.get('/errors', ownerOrAdmin, async (_req, res, next) => {
   try {
     res.json(await getErrorLogs());
   } catch (err) {
@@ -2404,7 +2506,7 @@ r.get('/errors', async (_req, res, next) => {
   }
 });
 
-r.post('/backup', async (_req, res, next) => {
+r.post('/backup', ownerOrAdmin, async (_req, res, next) => {
   try {
     const __dirname = path.dirname(fileURLToPath(import.meta.url));
     const backupDir = process.env.BACKUP_DIR || path.join(__dirname, '..', '..', 'backups');
@@ -2441,12 +2543,16 @@ r.post('/stock-moves', async (req, res, next) => {
     const nextGst = taxType === 'gst' ? curGst + delta : curGst;
     const nextNonGst = taxType === 'non_gst' ? curNonGst + delta : curNonGst;
     const nextTotal = nextGst + nextNonGst;
-    const updatedProduct = update('products', p.id, {
+    let updatedProduct = update('products', p.id, {
       gstStock: nextGst,
       nonGstStock: nextNonGst,
       stock: nextTotal,
       trackStock: true,
     });
+    if (str(req.body.variantId, 60)) {
+      moveVariants([{ productId: p.id, variantId: str(req.body.variantId, 60), qty }], mode === 'in' ? 1 : -1);
+      updatedProduct = findById('products', p.id);
+    }
     await upsertRowDirect('products', updatedProduct).catch(() => {});
 
     const supplierName = str(req.body.supplierName, 140);
@@ -2534,6 +2640,15 @@ r.get('/products', (req, res) => {
   if (req.query.status === 'active') list = list.filter((p) => p.active !== false);
   if (req.query.status === 'inactive') list = list.filter((p) => p.active === false);
   if (req.query.categoryId) list = list.filter((p) => inCategory(p, req.query.categoryId));
+  for (const k of ['model', 'size', 'material', 'weight', 'packaging']) {
+    const want = str(req.query[k], 80).toLowerCase();
+    if (want) list = list.filter((p) => `${p[k] || ''} ${k === 'size' ? (p.sizes || []).join(' ') : ''}`.toLowerCase().includes(want));
+  }
+  if (managers && req.query.supplierId) list = list.filter((p) => vendorsOf(p).some((v) => v.supplierId === req.query.supplierId));
+  if (req.query.fileId) list = list.filter((p) => p.sourceFileId === req.query.fileId);
+  if (req.query.stock === 'in') list = list.filter((p) => p.unlimitedStock || num(p.stock, 0) > 0);
+  if (req.query.stock === 'out') list = list.filter((p) => !p.unlimitedStock && num(p.stock, 0) <= 0);
+  if (req.query.stock === 'low') list = list.filter((p) => !p.unlimitedStock && num(p.stock, 0) > 0 && num(p.stock, 0) <= num(p.lowStock, 0));
   const price = (p) => num([...(p.tiers || [])].sort((a, b) => a.min - b.min)[0]?.price, 0);
   const sorters = {
     newest: (a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0),
@@ -2541,6 +2656,9 @@ r.get('/products', (req, res) => {
     price_asc: (a, b) => price(a) - price(b), price_desc: (a, b) => price(b) - price(a),
     stock_desc: (a, b) => num(b.stock, 0) - num(a.stock, 0), stock_asc: (a, b) => num(a.stock, 0) - num(b.stock, 0),
   };
+  const [lo, hi] = [num(req.query.minPrice, 0), num(req.query.maxPrice, 0)];
+  if (lo) list = list.filter((p) => price(p) >= lo);
+  if (hi) list = list.filter((p) => price(p) <= hi);
   list.sort(sorters[req.query.sort] || sorters.newest);
   res.json(list);
 });
@@ -2731,7 +2849,8 @@ r.post('/price-check', (req, res) => {
     if (!p) return null;
     const qty = Math.max(1, Math.floor(num(i.qty, 1)));
     const mine = withDeals(withPriceList(p, c?.priceList), deals);
-    return { productId: p.id, qty, unit: unitPrice(mine, qty), listUnit: unitPrice(p, qty), source: mine.priceSource || (c?.priceList && p.priceLists?.[c.priceList]?.length ? 'price list' : '') };
+    const v = variantById(p, str(i.variantId, 60));
+    return { productId: p.id, ...(v ? { variantId: v.id } : {}), qty, unit: v ? variantUnit(p, mine, v, qty) : unitPrice(mine, qty), listUnit: v ? variantUnit(p, p, v, qty) : unitPrice(p, qty), source: mine.priceSource || (c?.priceList && p.priceLists?.[c.priceList]?.length ? 'price list' : '') };
   }).filter(Boolean);
   res.json({ items });
 });
@@ -2750,7 +2869,7 @@ function linkFields(b) {
   if (b.priceMode != null) out.priceMode = ['list', 'markup', 'discount'].includes(b.priceMode) ? b.priceMode : 'list';
   if (b.pricePct != null) out.pricePct = Math.max(0, Math.min(out.priceMode === 'discount' || b.priceMode === 'discount' ? 90 : 300, num(b.pricePct, 0)));
   for (const k of ['minPrice', 'maxPrice']) if (b[k] != null) out[k] = Math.max(0, num(b[k], 0));
-  if (b.priceList != null) out.priceList = PRICE_LISTS.some((x) => x.id === b.priceList) ? b.priceList : '';
+  if (b.priceList != null) out.priceList = isPriceList(b.priceList) ? b.priceList : '';
   return out;
 }
 r.get('/catalogue-links', (_req, res) => res.json(col('catalogueLinks').map(linkOut)));
@@ -3016,11 +3135,9 @@ r.get('/stock', (req, res) => {
   const deductOnConfirm = s.stockDeductOn === 'confirmed';
   const booked = {};
   for (const sc of col('showcases').filter((x) => x.quoteStatus === 'approved' && !x.cancelled)) {
-    const sent = {};
-    for (const d of col('dispatches').filter((x) => x.orderRef === `sc-${sc.id}` && dispatchStatus(x.status) !== 'cancelled')) for (const it of d.items || []) sent[it.productId] = num(sent[it.productId]) + num(it.qty);
-    for (const l of sc.shortlist || []) {
-      const left = Math.max(0, Math.floor(num(l.qty, 0)) - num(sent[l.productId]));
-      sent[l.productId] = Math.max(0, num(sent[l.productId]) - Math.floor(num(l.qty, 0)));
+    const sent = sentPerLine(sc.id, sc.shortlist || []);
+    for (const [i, l] of (sc.shortlist || []).entries()) {
+      const left = Math.max(0, Math.floor(num(l.qty, 0)) - sent[i]);
       if (left > 0) booked[l.productId] = num(booked[l.productId]) + left;
     }
   }
@@ -3059,7 +3176,7 @@ export function dailySummaryText(now = new Date()) {
   const s = getSettings();
   const day0 = new Date(now); day0.setHours(0, 0, 0, 0);
   const since = new Date(day0.getTime() - dayMs).toISOString();
-  const inr = (v) => '₹' + Math.round(num(v, 0)).toLocaleString('en-IN');
+  const inr = (v) => moneyText(Math.round(num(v, 0)));
   const scs = col('showcases');
   const confirmed = scs.filter((x) => x.quoteStatus === 'approved' && String(x.approvedAt || x.updatedAt || '') >= since);
   const newLeads = col('leads').filter((l) => String(l.createdAt || '') >= since);
@@ -3100,7 +3217,7 @@ r.get('/daily-summary', (req, res) => {
   res.json({ text: dailySummaryText(), to: s.dailySummaryTo || s.whatsapp || '', enabled: !!s.dailySummary });
 });
 
-r.get('/observability', async (req, res) => {
+r.get('/observability', ownerOrAdmin, async (req, res) => {
   const logs = await Promise.resolve(getErrorLogs()).catch(() => []);
   res.json({
     latency: getLatencySummary(),

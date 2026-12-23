@@ -70,6 +70,14 @@ class WaWebManager {
     this._onStatus = null;
     this._onInbound = null;
     this._onEvent = null;
+    this._onOwn = null;
+    this._mine = []; // what this app sent in the last minutes, so it isn't taken for a reply typed on the phone
+  }
+
+  _sentByApp(phone, body) {
+    const now = Date.now();
+    this._mine = this._mine.filter((x) => now - x.at < 5 * 60e3);
+    this._mine.push({ key: `${phone}|${String(body || '').trim()}`, at: now });
   }
 
   hasSavedSession() {
@@ -109,10 +117,11 @@ class WaWebManager {
     this._onStatus?.(this.getStatus());
   }
 
-  async connect({ onStatus, onInbound, onEvent, phoneNumber = '', _retriedFresh = false } = {}) {
+  async connect({ onStatus, onInbound, onEvent, onOwn, phoneNumber = '', _retriedFresh = false } = {}) {
     if (onStatus) this._onStatus = onStatus;
     if (onInbound) this._onInbound = onInbound;
     if (onEvent) this._onEvent = onEvent;
+    if (onOwn) this._onOwn = onOwn;
 
     const pairPhone = phoneNumber ? cleanPhone(phoneNumber) : '';
     const requestedMode = pairPhone ? 'phone' : 'qr';
@@ -247,15 +256,42 @@ class WaWebManager {
 
     client.on('message', async (msg) => {
       try {
-        if (!msg || msg.fromMe || msg.isStatus || String(msg.from || '').endsWith('@g.us')) return;
+        // Only one-to-one chats: never groups, broadcasts, channels or status updates.
+        if (!msg || msg.fromMe || msg.isStatus || !/@(?:c\.us|lid)$/.test(String(msg.from || ''))) return;
         const contactInfo = await msg.getContact().catch(() => null);
         const rawNumber = contactInfo?.number || String(msg.from || '').replace(/@.*$/, '');
         const phone = cleanPhone(rawNumber);
         if (!phone || phone.length < 10) return;
         const pushname = contactInfo?.pushname || contactInfo?.name || '';
         const text = msg.body || (msg.hasMedia ? `[${msg.type || 'media'}]` : '');
-        await this._onInbound?.({ phone, pushname, text, wamid: msg.id?._serialized || `ww.${Date.now()}` });
-      } catch {}
+        // A new chat has nothing before this message. If the history can't be read, treat the chat as an old one.
+        let isNew = false;
+        try {
+          const chat = await msg.getChat();
+          const before = await chat.fetchMessages({ limit: 5 });
+          isNew = !chat.isGroup && before.filter((m) => m.id?._serialized !== msg.id?._serialized && !['e2e_notification', 'notification_template', 'notification'].includes(m.type)).length === 0;
+        } catch {}
+        let file = null;
+        if (msg.hasMedia) {
+          const m = await msg.downloadMedia().catch(() => null);
+          if (m?.data && m.data.length < 34e6) file = { data: m.data, type: m.mimetype || '', name: m.filename || '' };
+        }
+        await this._onInbound?.({ phone, pushname, text, isNew, file, wamid: msg.id?._serialized || `ww.${Date.now()}` });
+      } catch (err) { console.warn('[whatsapp] inbound', err?.message); }
+    });
+
+    // The owner answered from the phone: note it and let the person take over.
+    client.on('message_create', async (msg) => {
+      try {
+        if (!msg?.fromMe || msg.isStatus || !/@(?:c\.us|lid)$/.test(String(msg.to || ''))) return;
+        const chat = await msg.getChat().catch(() => null);
+        const contact = chat ? await chat.getContact().catch(() => null) : null;
+        const phone = cleanPhone(contact?.number || String(msg.to).replace(/@.*$/, ''));
+        const key = `${phone}|${String(msg.body || '').trim()}`;
+        const at = this._mine.findIndex((x) => x.key === key);
+        if (at >= 0) { this._mine.splice(at, 1); return; }
+        await this._onOwn?.({ phone, text: msg.body || `[${msg.type || 'media'}]`, wamid: msg.id?._serialized || '' });
+      } catch (err) { console.warn('[whatsapp] own message', err?.message); }
     });
 
     client.initialize().catch(async (err) => {
@@ -306,6 +342,7 @@ class WaWebManager {
     }
     try {
       const chatId = `${phone}@c.us`;
+      this._sentByApp(phone, body);
       const sent = await this.client.sendMessage(chatId, String(body || ''));
       return { success: true, simulated: false, messageId: sent?.id?._serialized || `waweb.${Date.now()}` };
     } catch (err) {
@@ -328,6 +365,7 @@ class WaWebManager {
         return await this.sendText(phoneRaw, caption || link);
       }
       const chatId = `${phone}@c.us`;
+      this._sentByApp(phone, caption);
       const sent = await this.client.sendMessage(chatId, media, { caption: caption || '' });
       return { success: true, simulated: false, messageId: sent?.id?._serialized || `waweb.media.${Date.now()}` };
     } catch (err) {

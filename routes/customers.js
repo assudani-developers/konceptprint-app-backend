@@ -1,5 +1,6 @@
 // Customers & showcases: every customer with their orders (showcases), each order's stage,
 // progress steps and "what's next", matched to Showkase's rules in lib/showkaseLogic.js.
+import { variantById } from '../lib/variants.js';
 import { vendorsOut } from '../lib/vendors.js';
 import { Router } from 'express';
 import { col, findById, insert, update, remove, getSettings, setSettings, code } from '../lib/db.js';
@@ -7,7 +8,9 @@ import { runWithSerializedLock } from '../lib/infra/redisClient.js';
 import { allocateInvoiceNumber, invoiceOut, linkOut } from './workspace.js';
 import { canSeeCosts } from '../lib/auth.js';
 import { discountRules } from '../lib/deals.js';
-import { cleanTiers } from '../lib/productCats.js';
+import { cleanTiers, isPriceList } from '../lib/productCats.js';
+import { sentPerLine } from '../lib/stock.js';
+import { moneyText } from '../lib/money.js';
 import { hydrateShowcase } from './showcases.js';
 import {
   orderPipeline, latestOrder, defaultOrderTab, ORDER_STAGES, STAGE_STEPS, last10, isGstin, gstinState, r2,
@@ -184,7 +187,7 @@ function customerFields(b) {
   }
   if (b.gstin != null) out.gstin = str(b.gstin, 20).toUpperCase();
   // Which price list this customer buys at: wholesale, reseller, corporate or normal ('').
-  if (b.priceList != null) out.priceList = ['wholesale', 'reseller', 'corporate'].includes(b.priceList) ? b.priceList : '';
+  if (b.priceList != null) out.priceList = isPriceList(b.priceList) ? b.priceList : '';
   if (out.email) out.email = out.email.toLowerCase();
   return out;
 }
@@ -272,7 +275,7 @@ r.get('/order/:showcaseId/checks', (req, res) => {
   const zero = h.quoteSummary.zeroPriced || [];
   res.json({
     canSend: zero.length === 0 && h.shortlist.length > 0,
-    problem: zero.length ? `Can't send: ${zero.length === 1 ? 'an item is' : `${zero.length} items are`} at ₹0` : h.shortlist.length ? '' : 'Nothing in the quote yet',
+    problem: zero.length ? `Can't send: ${zero.length === 1 ? 'an item is' : `${zero.length} items are`} at ${moneyText(0)}` : h.shortlist.length ? '' : 'Nothing in the quote yet',
     belowCost,
     pipeline: orderCard(sc),
   });
@@ -408,7 +411,7 @@ r.post('/order/:id/invoices', async (req, res, next) => {
     const quoteItems = h.shortlist.map((l) => {
       const p = findById('products', l.productId) || {};
       return {
-        productId: l.productId, name: l.productName, model: p.model || p.sku || '', hsn: l.hsn || p.hsn || '', qty: l.qty,
+        productId: l.productId, ...(l.variantId ? { variantId: l.variantId } : {}), name: l.productName, model: p.model || p.sku || '', hsn: l.hsn || p.hsn || '', qty: l.qty,
         unitPrice: l.unit, total: l.total, gstRate: l.gstRate ?? p.gstRate ?? null, brandingNote: l.brandingNote || '',
       };
     });
@@ -477,18 +480,17 @@ function sentByProduct(sc) {
 
 export function productionOut(sc) {
   const h = hydrateShowcase(sc);
-  const { sent, delivered } = sentByProduct(sc);
-  const left = { ...sent };
+  const { delivered } = sentByProduct(sc);
+  const gone = sentPerLine(sc.id, h.shortlist);
   const lines = h.shortlist.map((l, i) => {
-    const raw = (sc.shortlist || [])[i] || {};
-    const take = Math.min(num(left[l.productId]), l.qty);
-    left[l.productId] = num(left[l.productId]) - take;
+    const raw = (sc.shortlist || [])[l.lineIndex ?? i] || {};
+    const take = gone[i];
     const p = findById('products', l.productId) || {};
     const prog = lineProgress(l.qty, raw.ready, take);
     const needsMockup = !sc.mockupsOff && !raw.mockupNotNeeded;
     return {
-      index: i, productId: l.productId, name: l.productName, model: p.model || p.sku || '', image: l.productImage,
-      unit: l.unit, stock: num(p.stock, 0),
+      index: l.lineIndex ?? i, productId: l.productId, variantId: l.variantId || '', name: l.productName, model: p.model || p.sku || '', image: l.productImage,
+      unit: l.unit, stock: num(l.variantId ? variantById(p, l.variantId)?.stock ?? p.stock : p.stock, 0),
       mockup: !needsMockup ? 'not_needed' : raw.mockupStatus === 'approved' ? 'approved' : raw.mockupUrl ? 'waiting' : 'needed',
       printing: PRINTING[raw.printing] ? raw.printing : 'not_started',
       printingBy: raw.printingBy || '', printingAt: raw.printingAt || null,
@@ -651,6 +653,9 @@ r.patch('/order/:id/deadline', (req, res) => {
 });
 
 // ---- Sourcing: who makes each product, buying price and margin (owners, admins, managers) ----
+// What suppliers said about their stock of this product, newest first.
+const supplierAnswers = (productId) => col('suppliers').flatMap((s) => (s.stockAnswers || []).filter((a) => a.productId === productId).map((a) => ({ ...a, supplierId: s.id, supplierName: s.name })))
+  .sort((a, b) => String(b.at).localeCompare(String(a.at))).slice(0, 5);
 r.get('/order/:id/sourcing', (req, res) => {
   const sc = findOrder(req.params.id);
   if (!sc) return res.status(404).json({ error: 'Order not found' });
@@ -665,7 +670,7 @@ r.get('/order/:id/sourcing', (req, res) => {
     return {
       productId: l.productId, name: l.productName, model: p.model || p.sku || '', qty: l.qty, unit: l.unit, gstRate: l.gstRate ?? p.gstRate ?? null,
       supplierId: sup?.id || '', supplierName: sup?.name || '', supplierPhone: sup?.phone || sup?.whatsapp || '',
-      vendors, cost, buy: cost != null ? r2(cost * l.qty) : null, marginEach: cost != null ? r2(l.unit - cost) : null,
+      vendors, answers: supplierAnswers(p.id), cost, buy: cost != null ? r2(cost * l.qty) : null, marginEach: cost != null ? r2(l.unit - cost) : null,
       margin: cost != null ? r2((l.unit - cost) * l.qty) : null,
       belowMoq: moq > 0 && l.qty < moq ? `Below their MOQ of ${moq}.` : '',
     };
