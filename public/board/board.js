@@ -168,7 +168,13 @@ function renderHead() {
   const intro = !n ? ''
     : locked() ? n + (n === 1 ? ' piece' : ' pieces') + ' curated by ' + esc(V.name) + '.'
       : n + (n === 1 ? ' piece' : ' pieces') + ' curated by ' + esc(V.name) + '. Tap ♡ to shortlist and set quantities — ' + esc(V.contactName || 'we') + ' will see your picks instantly.';
-  $('head').innerHTML = '<div class="hero"><div><span class="chip">✦ Private selection</span><h1>' + esc(sc.title || ('Hand-picked for ' + (sc.company || sc.clientName || 'you'))) + '</h1><p class="lede">' + intro + '</p></div>'
+  const pdfBase = ORIGIN + '/api/showcases/' + encodeURIComponent(sc.slug) + '/products-pdf';
+  const pdfBar = n
+    ? '<div class="pdf-bar"><span class="pdf-lbl">' + I.file.replace('<svg', '<svg width="15" height="15"') + ' Product PDF</span>'
+      + '<a class="pdf-btn" href="' + esc(pdfBase + '?prices=1') + '" target="_blank" rel="noopener">With price</a>'
+      + '<a class="pdf-btn alt" href="' + esc(pdfBase + '?prices=0') + '" target="_blank" rel="noopener">Without price</a></div>'
+    : '';
+  $('head').innerHTML = '<div class="hero"><div><span class="chip">✦ Private selection</span><h1>' + esc(sc.title || ('Hand-picked for ' + (sc.company || sc.clientName || 'you'))) + '</h1><p class="lede">' + intro + '</p>' + pdfBar + '</div>'
     + (n ? '<div class="ring"><svg viewBox="0 0 44 44"><circle cx="22" cy="22" r="18" fill="none" stroke="#E7E4DE" stroke-width="5"/><circle cx="22" cy="22" r="18" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round" stroke-dasharray="' + C + '" stroke-dashoffset="' + (C * (1 - pct)) + '"/></svg><div><b>' + picked + ' shortlisted</b><span>' + rev + ' of ' + n + ' reviewed</span></div></div>' : '')
     + '</div>';
 }

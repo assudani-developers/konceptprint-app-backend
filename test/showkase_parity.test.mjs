@@ -355,6 +355,56 @@ test('Showkase parity', { skip: LOCAL || process.env.TEST_DATABASE_URL ? false :
     assert.deepEqual(await names('q=parity&minPrice=200'), []);
     assert.equal((await call('POST', `${W}/products/drive-photos`, { url: 'https://evil.example/file/d/abcdefghijkl' }, owner)).status, 400);
   });
+
+  await t.test('product PDF on customer links: with price, without price, and locked links', async () => {
+    const p = await make({ name: 'PDF Thermo Mug', tiers: [{ min: 10, price: 345 }, { min: 100, price: 299 }] });
+    const sc = (await call('POST', '/api/showcases', { title: 'PDF Test Board', clientName: 'Meera', company: 'Meera Co', phone: '9000011223', productIds: [p.id] }, owner)).body;
+
+    // Customer board page loads v7 script
+    const boardHtml = await (await fetch(`${BASE}/showcase/${sc.slug}`)).text();
+    assert.ok(boardHtml.includes('board.js?v=7'));
+
+    // With price PDF shows product and both rates
+    const wp = await fetch(`${BASE}/api/showcases/${sc.slug}/products-pdf?prices=1`);
+    assert.equal(wp.status, 200);
+    const wpHtml = await wp.text();
+    assert.ok(wpHtml.includes('PDF Thermo Mug') && wpHtml.includes('345') && wpHtml.includes('299') && wpHtml.includes('With prices'));
+
+    // Without price PDF shows product and hides prices completely
+    const np = await fetch(`${BASE}/api/showcases/${sc.slug}/products-pdf?prices=0`);
+    assert.equal(np.status, 200);
+    const npHtml = await np.text();
+    assert.ok(npHtml.includes('PDF Thermo Mug') && npHtml.includes('Without prices'));
+    assert.ok(!npHtml.includes('345') && !npHtml.includes('299'), 'without-price PDF must not leak product rates');
+
+    // Closed link blocks anonymous PDF download (410), staff signed token still works
+    await call('PATCH', `/api/showcases/${sc.slug}`, { linkClosed: true }, owner);
+    assert.equal((await fetch(`${BASE}/api/showcases/${sc.slug}/products-pdf?prices=1`)).status, 410);
+    const staffView = (await call('GET', `/api/showcases/${sc.slug}`, null, owner)).body;
+    assert.ok(staffView.productsPdfWithPriceUrl && staffView.productsPdfWithoutPriceUrl);
+    assert.equal((await fetch(`${BASE}${staffView.productsPdfWithoutPriceUrl}`)).status, 200);
+
+    // Catalogue link: public page shows both buttons; showPrices=false never leaks prices even with ?prices=1
+    const fullHtml = await (await fetch(`${BASE}/c/full`)).text();
+    assert.ok(fullHtml.includes('products-pdf?prices=1') && fullHtml.includes('products-pdf?prices=0'));
+    const hidden = (await call('POST', `${W}/catalogue-links`, { name: 'No Price Link', showPrices: false, productIds: [p.id] }, owner)).body;
+    const hPage = await (await fetch(`${BASE}/c/${hidden.slug}`)).text();
+    assert.ok(!hPage.includes('products-pdf?prices=1') && hPage.includes('products-pdf?prices=0'));
+    const hPdf = await (await fetch(`${BASE}/api/catalogue/${hidden.slug}/products-pdf?prices=1`)).text();
+    assert.ok(hPdf.includes('PDF Thermo Mug') && !hPdf.includes('345') && !hPdf.includes('299'));
+
+    // Staff full catalogue pdf-link supports ?prices=0
+    const pdfLink = (await call('GET', `${W}/products/pdf-link?prices=0`, null, owner)).body;
+    assert.ok(pdfLink.url.includes('prices=0') && pdfLink.urlWithPrice.includes('prices=1') && pdfLink.urlWithoutPrice.includes('prices=0'));
+    const noPriceCat = await (await fetch(pdfLink.url)).text();
+    assert.ok(noPriceCat.includes('Without price') && !noPriceCat.includes('>Rate</th>'));
+
+    // Single product share PDF respects ?prices=0 and ?prices=1
+    const sp0 = await (await fetch(`${BASE}/api/p/${p.slug}/products-pdf?prices=0`)).text();
+    assert.ok(sp0.includes('PDF Thermo Mug') && !sp0.includes('345'));
+    const sp1 = await (await fetch(`${BASE}/api/p/${p.slug}/products-pdf?prices=1`)).text();
+    assert.ok(sp1.includes('PDF Thermo Mug') && sp1.includes('345'));
+  });
 });
 
 test('Google Drive links are read, other addresses are not', async () => {

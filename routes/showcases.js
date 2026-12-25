@@ -5,7 +5,7 @@ import path from 'path';
 import { col, findById, insert, update, remove, slugify, code, getSettings } from '../lib/db.js';
 import { optionalUser, requireStaff } from '../lib/auth.js';
 import { staffOf, publicShowcase, linkSlug } from '../lib/showcaseAccess.js';
-import { moneyText } from '../lib/money.js';
+import { moneyText, currencySymbol, numberLocale } from '../lib/money.js';
 import { variantById, variantUnit, publicVariants, slabQty } from '../lib/variants.js';
 import { clientPhoto, clientPhotos } from '../lib/media.js';
 import { hideFor, isLimited } from '../lib/roles.js';
@@ -20,6 +20,7 @@ import { quoteTotals, gstMode, quoteExpired, amountInWords, DEFAULT_QUOTE_TERMS,
 import { rateLimit } from '../lib/rateLimit.js';
 import { emitRealtime } from '../lib/infra/realtime.js';
 import { invoiceHtml } from '../lib/invoicePage.js';
+import { renderProductsPdfHtml } from '../lib/productsPdfPage.js';
 import { orderPay, qrPng, pendingClaim, orderMoney } from '../lib/orderPay.js';
 
 const mockupMemUpload = multer({
@@ -237,7 +238,13 @@ function broadcastShowcaseUpdate(sc, hydrated) {
 
 const findShowcase = (req) => col('showcases').find((x) => x.slug === req.params.slug || x.id === req.params.slug);
 const CLOSED = { error: 'This FlowKase has been closed.' };
-const viewFor = (staff, h) => (isLimited(staff) ? hideFor(staff, h) : staff ? { ...h, ...(h.pay?.qr ? { pay: { ...h.pay, qr: `${h.pay.qr}&k=${encodeURIComponent(noteLinkToken('pay-qr', h.id))}` } } : {}), invoiceUrl: `/api/showcases/${encodeURIComponent(h.slug)}/invoice?t=${encodeURIComponent(noteLinkToken('order-invoice', h.id))}` } : publicShowcase(h));
+const viewFor = (staff, h) => (isLimited(staff) ? hideFor(staff, h) : staff ? {
+  ...h,
+  ...(h.pay?.qr ? { pay: { ...h.pay, qr: `${h.pay.qr}&k=${encodeURIComponent(noteLinkToken('pay-qr', h.id))}` } } : {}),
+  invoiceUrl: `/api/showcases/${encodeURIComponent(h.slug)}/invoice?t=${encodeURIComponent(noteLinkToken('order-invoice', h.id))}`,
+  productsPdfWithPriceUrl: `/api/showcases/${encodeURIComponent(h.slug)}/products-pdf?prices=1&t=${encodeURIComponent(noteLinkToken('order-products-pdf', h.id))}`,
+  productsPdfWithoutPriceUrl: `/api/showcases/${encodeURIComponent(h.slug)}/products-pdf?prices=0&t=${encodeURIComponent(noteLinkToken('order-products-pdf', h.id))}`,
+} : publicShowcase(h));
 
 r.get('/:slug/live', async (req, res) => {
   const sc = findShowcase(req);
@@ -295,6 +302,71 @@ r.get('/:slug/invoice', async (req, res) => {
   };
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   return res.send(invoiceHtml(fallbackInv, getSettings()));
+});
+
+// Product catalogue PDF for this FlowKase link: with prices (?prices=1) or without prices (?prices=0).
+r.get('/:slug/products-pdf', async (req, res) => {
+  const scRaw = findShowcase(req);
+  if (!scRaw) return res.status(404).type('text').send('FlowKase not found');
+  if (scRaw.linkClosed && !checkNoteToken(req.query.t, 'order-products-pdf', scRaw.id) && !(await staffOf(req))) {
+    return res.status(410).type('text').send(CLOSED.error);
+  }
+  const sc = publicShowcase(hydrateShowcase(scRaw, null));
+  const s = getSettings();
+  const rawBrand = String(s.workspaceName || s.storeName || '').trim();
+  const brandName = !rawBrand || /koncept\s*print/i.test(rawBrand) ? 'FlowKase' : rawBrand;
+  const proto = req.headers['x-forwarded-proto'] || req.protocol || 'http';
+  const host = req.headers['x-forwarded-host'] || req.get('host');
+  const origin = `${proto}://${host}`;
+  const showPrice = req.query.prices !== '0';
+  const basePdf = `/api/showcases/${encodeURIComponent(sc.slug)}/products-pdf`;
+  const products = (sc.products || []).map((p) => ({
+    name: p.name,
+    sku: p.sku,
+    model: p.model,
+    category: p.category?.name || '',
+    short: p.short || '',
+    description: p.description || '',
+    images: p.images || [],
+    minQty: p.minQty || 1,
+    unitLabel: p.unitLabel || 'pcs',
+    size: p.size || '',
+    material: p.material || '',
+    weight: p.weight || '',
+    ready: p.readyNote || '',
+    customUnit: p.customUnit,
+    startingAt: p.startingAt,
+    lowestUnit: p.lowestUnit,
+    tiers: p.tiers || [],
+    gstRate: p.gstRate ?? s.gstRate ?? 18,
+    variants: p.variants || [],
+  }));
+  const tok = req.query.t ? `&t=${encodeURIComponent(String(req.query.t))}` : '';
+  res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src https: http: data:");
+  res.setHeader('X-Robots-Tag', 'noindex');
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  return res.send(renderProductsPdfHtml({
+    title: sc.title || `Selection for ${sc.company || sc.clientName || 'Client'}`,
+    subtitle: [sc.number, sc.company || sc.clientName].filter(Boolean).join(' · '),
+    brand: {
+      name: brandName,
+      logo: s.logoUrl || '',
+      color: s.brandColor || '#6B1D2F',
+      phone: s.whatsapp || s.phone || '',
+      email: s.email || '',
+      gstin: s.gstin || '',
+      currency: currencySymbol(s),
+      locale: numberLocale(s),
+    },
+    products,
+    showPrice,
+    allowPriceToggle: true,
+    withPriceUrl: `${basePdf}?prices=1${tok}`,
+    withoutPriceUrl: `${basePdf}?prices=0${tok}`,
+    taxName: s.taxName || 'GST',
+    showGst: !(sc.quoteSummary?.nonGst),
+    origin,
+  }));
 });
 
 // The QR for exactly what is still to pay on a confirmed order.

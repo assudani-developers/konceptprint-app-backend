@@ -2667,7 +2667,11 @@ r.get('/products/export-csv', (_req, res) => {
 r.get('/products/pdf-link', async (req, res) => {
   const { noteLinkToken } = await import('../lib/notePages.js');
   const base = `${req.headers['x-forwarded-proto'] || req.protocol}://${req.headers['x-forwarded-host'] || req.get('host')}`;
-  res.json({ url: `${base}/note/catalogue/all?t=${encodeURIComponent(noteLinkToken('catalogue', 'all'))}` });
+  const tok = encodeURIComponent(noteLinkToken('catalogue', 'all'));
+  const urlWithPrice = `${base}/note/catalogue/all?t=${tok}&prices=1`;
+  const urlWithoutPrice = `${base}/note/catalogue/all?t=${tok}&prices=0`;
+  const wantPrice = req.query.prices !== '0';
+  res.json({ url: wantPrice ? urlWithPrice : urlWithoutPrice, urlWithPrice, urlWithoutPrice });
 });
 r.get('/products', (req, res) => {
   const managers = canSeeCosts(req.staff);
