@@ -470,7 +470,7 @@ test('Showkase-style workspace features', { skip: SKIP_REASON }, async (t) => {
       assert.equal(keep.customPrices[p0.id], 99);
       await call('PATCH', `/api/showcases/${b.slug}`, { linkClosed: true }, owner);
       const closed = await fetch(`${BASE}/board/${b.slug}`);
-      assert.equal(closed.status, 410); assert.match(await closed.text(), /This showcase has been closed/);
+      assert.equal(closed.status, 410); assert.match(await closed.text(), /This FlowKase has been closed/);
       assert.equal((await call('PATCH', `/api/showcases/${b.slug}`, { shortlist: [{ productId: p0.id, qty: 1 }] })).status, 410);
       x = (await call('PATCH', `/api/showcases/${b.slug}`, { linkClosed: false }, owner)).body;
       assert.equal(x.linkClosed, false);

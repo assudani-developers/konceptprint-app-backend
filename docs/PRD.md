@@ -18,7 +18,7 @@ Unify custom-printing B2B workflows, corporate gifting client proposal boards, d
 | :--- | :--- |
 | **Owner** | Full workspace access including team/RBAC management, billing, tax settings, staff deletion, backups, and observability. |
 | **Manager** | Operations, storefront/CMS, catalogue, orders, quotes, reports, suppliers, and CRM; restricted from deleting users or modifying staff owner privileges. |
-| **Sales** | CRM leads, follow-ups, client proposal boards (Showcases), quotes, order tracking, and WhatsApp Web Assistant; supplier buying costs hidden. |
+| **Sales** | CRM leads, follow-ups, client proposal boards (FlowKases), quotes, order tracking, and WhatsApp Web Assistant; supplier buying costs hidden. |
 | **Production** | Logo mockup studio/approvals, printing stages, purchase orders, job work, and stock movements. |
 | **Dispatch** | Packing readiness, multi-part shipments, vehicle/LR/e-way bill details, and sample loan returns. |
 | **Viewer** | Read-only visibility across dashboards, stock ledger, and billing analytics. |
@@ -28,7 +28,7 @@ Unify custom-printing B2B workflows, corporate gifting client proposal boards, d
 
 ## 3. Core Functional Modules
 
-### 3.1 Workspace & Proposal Boards (Showcases)
+### 3.1 Workspace & Proposal Boards (FlowKases)
 - Curate category/product selections into shareable client links (`/showcase/:slug`, `/board/:slug`) with Open Graph rich link previews.
 - Clients shortlist items, pick variants/quantities, preview uploaded logos directly on product canvases, request changes, or approve quotes.
 - Approved boards automatically create Customer records and transition into Confirmed Orders.

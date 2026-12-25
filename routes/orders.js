@@ -17,7 +17,7 @@ const PAY_METHODS = ['phonepe', 'upi', 'cod', 'credit'];
 function checkRetailAccess(user) {
   const settings = getSettings();
   if (settings.retailEnabled === false && !['business', 'reseller'].includes(user?.accountType)) {
-    return 'Direct retail orders are currently paused. Please use a Business or Reseller account, or create a Showcase / Bulk Quote.';
+    return 'Direct retail orders are currently paused. Please use a Business or Reseller account, or create a FlowKase / Bulk Quote.';
   }
   return null;
 }

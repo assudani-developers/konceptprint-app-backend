@@ -570,7 +570,7 @@ r.patch('/orders/:id', (req, res) => {
   const { id } = req.params;
   if (id.startsWith('sc-')) {
     const sc = findById('showcases', id.slice(3));
-    if (!sc) return res.status(404).json({ error: 'Confirmed showcase order not found' });
+    if (!sc) return res.status(404).json({ error: 'Confirmed FlowKase order not found' });
     const patch = {};
     if (req.body.productionStage) patch.productionStage = str(req.body.productionStage, 40);
     if (req.body.dispatchStatus) patch.dispatchStatus = str(req.body.dispatchStatus, 40);

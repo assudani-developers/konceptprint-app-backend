@@ -8,7 +8,7 @@ import { runWithSerializedLock } from '../lib/infra/redisClient.js';
 import { allocateInvoiceNumber, invoiceOut, linkOut } from './workspace.js';
 import { canSeeCosts } from '../lib/auth.js';
 import { discountRules } from '../lib/deals.js';
-import { cleanTiers, isPriceList } from '../lib/productCats.js';
+import { cleanTiers, isPriceList, allPriceLists } from '../lib/productCats.js';
 import { sentPerLine } from '../lib/stock.js';
 import { moneyText } from '../lib/money.js';
 import { hydrateShowcase } from './showcases.js';
@@ -44,6 +44,7 @@ function ensureCustomers() {
       c = insert('customers', {
         name: sc.clientName || sc.company || 'Customer', company: sc.company || '', mobile: sc.phone || '', email: sc.email || '',
         gstin: sc.clientGstin || '', address: '', notes: '',
+        ...(isPriceList(sc.priceList) ? { priceList: sc.priceList } : {}),
         source: sc.source === 'whatsapp' || sc.source === 'website' ? sc.source : sc.source === 'catalogue_link' ? 'website' : 'team',
         createdBy: sc.createdBy || '', createdAt: sc.createdAt,
       });
@@ -119,6 +120,7 @@ export function orderCard(sc) {
     stage: p.stage, steps: p.steps, next: p.next, tone: p.tone, attention: p.attention, at: p.at, cta: p.cta,
     tab: defaultOrderTab(o, f.picked + f.box_builds, f.mockups_needed),
     value: f.total, received: f.received, balance: f.balance, overdue: f.overdue,
+    billType: sc.billType === 'non_gst' ? 'non_gst' : 'gst',
     items: f.picked, views: sc.views || 0, quoteExpired: hydrated.quoteExpired,
     created_at: sc.createdAt,
   };
@@ -159,22 +161,78 @@ function allCustomers() {
   return col('customers').map((c) => customerOut(c, byCustomer.get(c.id) || []));
 }
 
+// Buyer type = the price list the customer buys at. 'normal' stands for customers with none set.
+const buyerType = (c) => (isPriceList(c?.priceList) ? c.priceList : 'normal');
+
+// Wholesale, reseller, corporate (and the owner's own lists) at a glance: customers, orders and
+// bills, each split into with GST and without GST. ?list=reseller adds that type's bills.
+r.get('/segments', (req, res) => {
+  const customers = allCustomers();
+  const split = () => ({ orders: 0, orderValue: 0, bills: 0, billed: 0 });
+  const out = new Map([...allPriceLists(), { id: 'normal', label: 'Type not set' }]
+    .map((l) => [l.id, { id: l.id, label: l.label, builtIn: !!l.builtIn, customers: 0, orders: 0, running: 0, value: 0, gst: split(), nonGst: split() }]));
+  const byOrder = new Map();
+  const byKey = new Map();
+  const nameKey = (v) => str(v).toLowerCase();
+  for (const c of customers) {
+    const g = out.get(buyerType(c));
+    g.customers += 1;
+    for (const k of [last10(c.mobile), c.gstin, nameKey(c.company), nameKey(c.name)]) if (k && !byKey.has(k)) byKey.set(k, c);
+    for (const o of c.orders) {
+      byOrder.set(o.id, c);
+      byOrder.set(o.number, c);
+      if (o.status === 'cancelled') continue;
+      const part = o.billType === 'non_gst' ? g.nonGst : g.gst;
+      g.orders += 1;
+      if (o.status !== 'dispatched') g.running += 1;
+      g.value = r2(g.value + num(o.value));
+      part.orders += 1;
+      part.orderValue = r2(part.orderValue + num(o.value));
+    }
+  }
+  const want = str(req.query.list, 40);
+  const bills = [];
+  for (const inv of col('payments').map(invoiceOut)) {
+    if (inv.kind !== 'tax' || inv.payStatus === 'cancelled') continue;
+    const c = byOrder.get(inv.showcaseId) || byOrder.get(inv.orderNumber) || byKey.get(last10(inv.clientPhone))
+      || byKey.get(inv.clientGstin) || byKey.get(nameKey(inv.clientName));
+    const g = out.get(buyerType(c));
+    const part = inv.billingMode === 'non_gst' ? g.nonGst : g.gst;
+    part.bills += 1;
+    part.billed = r2(part.billed + num(inv.amount));
+    if (want && g.id === want) {
+      bills.push({ id: inv.id, invoiceNumber: inv.invoiceNumber, clientName: inv.clientName || c?.name || '', customerId: c?.id || '',
+        billingMode: inv.billingMode, amount: inv.amount, balance: inv.balance, payStatus: inv.payStatus, invoiceDate: inv.invoiceDate });
+    }
+  }
+  res.json({ segments: [...out.values()], ...(want ? { bills: bills.sort((a, b) => ms(b.invoiceDate) - ms(a.invoiceDate)) } : {}) });
+});
+
 r.get('/', (req, res) => {
   const q = str(req.query.q, 120).toLowerCase();
+  const list = str(req.query.list, 40);
+  const bill = ['gst', 'non_gst'].includes(req.query.bill) ? req.query.bill : '';
   const by = str(req.query.by, 60);
   const source = str(req.query.source, 20);
   const stage = str(req.query.stage, 20);
   const sort = SORTS[req.query.sort] ? req.query.sort : 'needs';
-  const base = allCustomers()
+  const everyone = allCustomers();
+  const found = everyone
     .filter((c) => !q || [c.name, c.company, c.email, c.mobile, ...c.orders.flatMap((o) => [o.number, o.title])].some((x) => String(x ?? '').toLowerCase().includes(q)))
     .filter((c) => !by || c.createdBy === by || c.orders.some((o) => o.createdBy === by))
-    .filter((c) => !source || (source === 'whatsapp' ? c.source === 'whatsapp' || !!c.lastWhatsappAt : c.source === source));
+    .filter((c) => !source || (source === 'whatsapp' ? c.source === 'whatsapp' || !!c.lastWhatsappAt : c.source === source))
+    .filter((c) => !bill || c.orders.some((o) => o.status !== 'cancelled' && o.billType === bill));
+  const base = found.filter((c) => !list || buyerType(c) === list);
+  const typeCounts = { '': found.length };
+  for (const c of found) typeCounts[buyerType(c)] = (typeCounts[buyerType(c)] || 0) + 1;
   const counts = { '': base.length, attention: base.filter((c) => c.attention).length, none: base.filter((c) => !c.latest).length };
   for (const s of ORDER_STAGES) counts[s.key] = base.filter((c) => matchStage(c, s.key)).length;
-  const all = allCustomers();
+  // In one buyer type's own tab, the totals are of that type.
+  const all = everyone.filter((c) => !list || buyerType(c) === list);
   res.json({
     customers: base.filter((c) => matchStage(c, stage)).sort(SORTS[sort]),
     counts,
+    typeCounts,
     stages: ORDER_STAGES,
     steps: STAGE_STEPS,
     total: all.length,

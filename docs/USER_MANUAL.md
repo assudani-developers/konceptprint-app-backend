@@ -22,8 +22,8 @@
 - Add manual leads or import `.xlsx` / `.csv` sheets under **Leads -> Import leads**.
 - Track calls, pipeline stages (`New`, `Qualified`, `Quoted`, `Negotiation`, `Won`, `Lost`), and daily callback reminders under **My follow-ups** (List, Calendar, or Everyone view).
 
-### B. Client Proposal Boards (Showcases)
-1. Open **Customers & showcases -> All client boards -> New showcase** (or convert a qualified Lead).
+### B. Client Proposal Boards (FlowKases)
+1. Open **Customers & FlowKases -> All client boards -> New FlowKase** (or convert a qualified Lead).
 2. Add products and share the generated link via WhatsApp (`Copy` or `Open in WhatsApp`).
 3. Upload or position client logos interactively in **Mockup studio** (drag/resize/rotate + Laser, UV, Foil, or Normal blend modes).
 4. Once the client approves items/mockups on the board, convert straight into billing & production.

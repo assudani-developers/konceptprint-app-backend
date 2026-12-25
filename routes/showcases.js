@@ -211,7 +211,7 @@ function markLeadWon(sc, total) {
   const now = new Date().toISOString();
   update('leads', lead.id, {
     stage: 'won', wonAt: now, lastContactAt: now, showcaseId: sc.id,
-    history: [{ at: now, by: 'Showcase', note: `Won — order approved (${sc.number})` }, ...(lead.history || [])].slice(0, 200),
+    history: [{ at: now, by: 'FlowKase', note: `Won — order approved (${sc.number})` }, ...(lead.history || [])].slice(0, 200),
     activities: [{ id: `${Date.now().toString(36)}`, kind: 'won', body: `order ${sc.number} approved · ${moneyText(Math.round(total))}`, at: now }, ...(lead.activities || [])].slice(0, 300),
   });
   return true;
@@ -236,12 +236,12 @@ function broadcastShowcaseUpdate(sc, hydrated) {
 }
 
 const findShowcase = (req) => col('showcases').find((x) => x.slug === req.params.slug || x.id === req.params.slug);
-const CLOSED = { error: 'This showcase has been closed.' };
+const CLOSED = { error: 'This FlowKase has been closed.' };
 const viewFor = (staff, h) => (isLimited(staff) ? hideFor(staff, h) : staff ? { ...h, ...(h.pay?.qr ? { pay: { ...h.pay, qr: `${h.pay.qr}&k=${encodeURIComponent(noteLinkToken('pay-qr', h.id))}` } } : {}), invoiceUrl: `/api/showcases/${encodeURIComponent(h.slug)}/invoice?t=${encodeURIComponent(noteLinkToken('order-invoice', h.id))}` } : publicShowcase(h));
 
 r.get('/:slug/live', async (req, res) => {
   const sc = findShowcase(req);
-  if (!sc) return res.status(404).json({ error: 'Showcase not found' });
+  if (!sc) return res.status(404).json({ error: 'FlowKase not found' });
   const staff = await staffOf(req);
   if (sc.linkClosed && !staff) return res.status(410).json(CLOSED);
   const hydrated = viewFor(staff, hydrateShowcase(sc, staff));
@@ -260,7 +260,7 @@ r.get('/:slug/live', async (req, res) => {
 
 r.get('/:slug/invoice', async (req, res) => {
   const sc = findShowcase(req);
-  if (!sc) return res.status(404).send('Showcase not found');
+  if (!sc) return res.status(404).send('FlowKase not found');
   if (sc.linkClosed && !checkNoteToken(req.query.t, 'order-invoice', sc.id) && !(await staffOf(req))) return res.status(410).send(CLOSED.error);
   const invoices = showcaseInvoices(sc);
   const picked = req.query.id ? invoices.find((i) => i.id === req.query.id) : invoices[0];
@@ -310,7 +310,7 @@ r.get('/:slug/pay-qr.png', async (req, res, next) => {
 
 r.get('/:slug', async (req, res) => {
   const sc = findShowcase(req);
-  if (!sc) return res.status(404).json({ error: 'Showcase not found' });
+  if (!sc) return res.status(404).json({ error: 'FlowKase not found' });
   const staff = await staffOf(req);
   if (sc.linkClosed && !staff) return res.status(410).json(CLOSED);
   // The team opening the link isn't counted as the client opening it.
@@ -329,9 +329,8 @@ r.post('/', requireStaff, (req, res) => {
   if (!clientName && !company) return res.status(400).json({ error: 'Client or company name is required.' });
   const title = s(b.title, 160) || `Hand-picked for ${company}`;
   const slug = linkSlug(`${company}-${title}`);
-  const productIds = Array.isArray(b.productIds) && b.productIds.length
-    ? b.productIds.map((x) => s(x, 60)).filter(Boolean)
-    : col('products').filter((p) => p.active && p.featured).slice(0, 8).map((p) => p.id);
+  // Only what the team picked. Nothing picked means an empty order, never products chosen for them.
+  const productIds = (Array.isArray(b.productIds) ? b.productIds : []).map((x) => s(x, 60)).filter(Boolean);
 
   const shortlist = Array.isArray(b.shortlist) ? b.shortlist.map((i) => ({
     productId: s(i.productId, 60),
@@ -360,6 +359,7 @@ r.post('/', requireStaff, (req, res) => {
     customerId: s(b.customerId, 60),
     priceList: isPriceList(b.priceList) ? b.priceList : (isPriceList(findById('customers', s(b.customerId, 60))?.priceList) ? findById('customers', s(b.customerId, 60)).priceList : ''),
     clientGstin: s(b.clientGstin, 20).toUpperCase(),
+    ...(['gst', 'non_gst'].includes(b.billType) ? { billType: b.billType } : {}),
     source: ['whatsapp', 'website', 'team'].includes(b.source) ? b.source : 'team',
     createdBy: req.staff?.id || req.user?.id || '',
     productIds,
@@ -381,7 +381,7 @@ r.post('/', requireStaff, (req, res) => {
 // Duplicate an order: same products for this or another customer; keep its prices or use today's.
 r.post('/:slug/duplicate', requireStaff, (req, res) => {
   const src = col('showcases').find((x) => x.slug === req.params.slug || x.id === req.params.slug);
-  if (!src) return res.status(404).json({ error: 'Showcase not found' });
+  if (!src) return res.status(404).json({ error: 'FlowKase not found' });
   const b = req.body || {};
   const cust = b.customerId ? findById('customers', s(b.customerId, 60)) : null;
   if (b.customerId && !cust) return res.status(400).json({ error: 'Customer not found' });
@@ -426,7 +426,7 @@ function lineEdits(i) {
 
 r.patch('/:slug', async (req, res) => {
   const sc = col('showcases').find((x) => x.slug === req.params.slug || x.id === req.params.slug);
-  if (!sc) return res.status(404).json({ error: 'Showcase not found' });
+  if (!sc) return res.status(404).json({ error: 'FlowKase not found' });
   // Clients (no team login) may only shortlist, approve / ask for changes and give a PO number.
   const staff = await staffOf(req);
   const raw = req.body || {};
@@ -442,7 +442,7 @@ r.patch('/:slug', async (req, res) => {
     return res.json(viewFor(staff, out));
   }
   const b = staff ? raw : Object.fromEntries(Object.entries(raw).filter(([k]) => ['shortlist', 'quoteStatus', 'approvedBy', 'poNumber', 'submitShortlist', 'clientMessage', 'approvalNote', 'approvalFiles', 'notForUs', 'seenIds', 'mockupDecision', 'clientRequest', 'clientLogoUpload', 'addSeconds', 'paymentClaim'].includes(k)));
-  if (!staff && sc.linkClosed) return res.status(410).json({ error: 'This showcase has been closed.' });
+  if (!staff && sc.linkClosed) return res.status(410).json({ error: 'This FlowKase has been closed.' });
   // While a quote is open the client's shortlist is locked.
   if (!staff && Array.isArray(b.shortlist) && ['sent', 'approved'].includes(sc.quoteStatus)) delete b.shortlist;
   if (!staff && b.quoteStatus && !['approved', 'changes_requested'].includes(b.quoteStatus)) delete b.quoteStatus;
@@ -674,7 +674,7 @@ r.post('/:slug/mockup', (req, res) => {
   mockupMemUpload.single('file')(req, res, async (uploadErr) => {
     if (uploadErr) return res.status(400).json({ error: uploadErr.message || 'Mockup upload failed.' });
     const sc = col('showcases').find((x) => x.slug === req.params.slug || x.id === req.params.slug);
-    if (!sc) return res.status(404).json({ error: 'Showcase not found' });
+    if (!sc) return res.status(404).json({ error: 'FlowKase not found' });
 
     const staff = await staffOf(req);
     if (sc.linkClosed && !staff) return res.status(410).json(CLOSED);
@@ -779,7 +779,7 @@ r.post('/:slug/mockup', (req, res) => {
 
 r.delete('/:slug', requireStaff, (req, res) => {
   const sc = col('showcases').find((x) => x.slug === req.params.slug || x.id === req.params.slug);
-  if (!sc) return res.status(404).json({ error: 'Showcase not found' });
+  if (!sc) return res.status(404).json({ error: 'FlowKase not found' });
   res.json({ ok: remove('showcases', sc.id) });
 });
 
