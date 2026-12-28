@@ -330,7 +330,7 @@ r.get('/:slug/products-pdf', async (req, res) => {
     images: p.images || [],
     minQty: p.minQty || 1,
     unitLabel: p.unitLabel || 'pcs',
-    size: p.size || '',
+    size: p.size || (Array.isArray(p.sizes) ? p.sizes.join(', ') : ''),
     material: p.material || '',
     weight: p.weight || '',
     ready: p.readyNote || '',

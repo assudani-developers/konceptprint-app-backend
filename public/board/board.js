@@ -69,6 +69,7 @@ function priceInfo(p) {
   return { unit, was: 0, label: '' };
 }
 const isTeamMockup = (l) => l.mockupUrl && l.mockupStatus !== 'client_design';
+const sizeLabel = (p) => (p.size || (Array.isArray(p.sizes) && p.sizes.length ? p.sizes.join(', ') : ''));
 const reviewedCount = () => { const n = nope(); const s = seen(); return products().filter((p) => lineOf(p.id) || n.has(p.id) || s.has(p.id)).length; };
 
 // ---------- saving ----------
@@ -310,7 +311,7 @@ function card(p) {
     + '<div class="cb">' + (p.category ? '<div class="cat">' + esc(p.category.name) + '</div>' : '')
     + '<button class="nm" onclick="openProduct(\'' + p.id + '\')">' + esc(p.name) + '</button>'
     + '<div class="pr num"><b>' + money(pi.unit) + '</b>' + (pi.was ? '<s>' + money(pi.was) + '</s>' : '') + (pi.label ? '<span class="lab">' + pi.label + '</span>' : '') + '</div>'
-    + '<div class="moq">MOQ ' + (p.minQty || 1) + (pi.from && pi.from < pi.unit ? ' · from ' + money(pi.from) + ' in bulk' : '') + '</div>'
+    + '<div class="moq">MOQ ' + (p.minQty || 1) + (sizeLabel(p) ? ' · Size ' + esc(sizeLabel(p)) : '') + (pi.from && pi.from < pi.unit ? ' · from ' + money(pi.from) + ' in bulk' : '') + '</div>'
     + (p.readyNote ? '<div class="moq">' + esc(p.readyNote) + '</div>' : '')
     + '<div class="acts">' + actions(p) + '</div></div></article>';
 }
@@ -371,6 +372,7 @@ function renderProduct() {
     + '<div><div class="big num"><b>' + money(pi.unit) + '</b>' + (pi.was ? '<s>' + money(pi.was) + '</s>' : '') + '<span class="muted" style="font-size:13px">per ' + esc((p.unitLabel || 'piece').replace(/s$/, '')) + ', excl. ' + esc(taxName) + '</span></div>' + (p.customUnit != null ? '<span class="lab">Special price for you</span>' : '') + '</div>'
     + (p.customUnit == null && tiers.length > 1 ? '<div class="box"><small>Bulk prices</small><table class="slabs num">' + tiers.map((t) => '<tr><td>' + t.min.toLocaleString('en-IN') + '+ ' + esc(p.unitLabel || 'pcs') + '</td><td>' + money(t.price) + '</td></tr>').join('') + '</table></div>' : '')
     + '<div class="box" style="max-width:220px"><small>Minimum order</small>' + (p.minQty || 1) + ' ' + esc((p.minQty || 1) === 1 ? (p.unitLabel || 'pcs').replace(/s$/, '') : (p.unitLabel || 'pcs')) + '</div>'
+    + (function(){const sp=[['Size',sizeLabel(p)],['Material',p.material],['Weight',p.weight],['Packaging',p.packaging],['Pieces per carton',p.piecesPerCarton?String(p.piecesPerCarton):'']].filter(x=>x[1]);return sp.length?'<div class="box"><small>Specifications</small><table class="slabs">'+sp.map(x=>'<tr><td class="muted">'+esc(x[0])+'</td><td style="text-align:right;font-weight:600">'+esc(x[1])+'</td></tr>').join('')+'</table></div>':'';})()
     + variantTable(p)
     + (opts.length && l && !locked() ? opts.map((o) => '<div><div class="cat" style="margin-bottom:6px">' + esc(o.name) + '</div><div class="vchips">' + o.values.map((v) => '<button class="' + (((l.selections || {})[o.name] || o.values[0].label) === v.label ? 'on' : '') + '" onclick="setVariant(\'' + p.id + '\',' + esc(JSON.stringify(o.name)) + ',' + esc(JSON.stringify(v.label)) + ')">' + esc(v.label) + (Number(v.add) ? ' <span class="muted">+' + money(v.add) + '</span>' : '') + '</button>').join('') + '</div></div>').join('')
       : opts.length ? opts.map((o) => '<div><div class="cat" style="margin-bottom:6px">' + esc(o.name) + '</div><div class="muted" style="font-size:13.5px">' + o.values.map((v) => esc(v.label)).join(' · ') + '</div></div>').join('') : '')

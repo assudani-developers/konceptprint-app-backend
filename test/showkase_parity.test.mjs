@@ -360,9 +360,9 @@ test('Showkase parity', { skip: LOCAL || process.env.TEST_DATABASE_URL ? false :
     const p = await make({ name: 'PDF Thermo Mug', tiers: [{ min: 10, price: 345 }, { min: 100, price: 299 }] });
     const sc = (await call('POST', '/api/showcases', { title: 'PDF Test Board', clientName: 'Meera', company: 'Meera Co', phone: '9000011223', productIds: [p.id] }, owner)).body;
 
-    // Customer board page loads v7 script
+    // Customer board page loads v8 script
     const boardHtml = await (await fetch(`${BASE}/showcase/${sc.slug}`)).text();
-    assert.ok(boardHtml.includes('board.js?v=7'));
+    assert.ok(boardHtml.includes('board.js?v=8'));
 
     // With price PDF shows product and both rates
     const wp = await fetch(`${BASE}/api/showcases/${sc.slug}/products-pdf?prices=1`);
