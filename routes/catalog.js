@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { col, getSettings, insert, findById, update } from '../lib/db.js';
 import { optionalUser } from '../lib/auth.js';
-import { unitPrice, priceView, round2 } from '../lib/pricing.js';
+import { unitPrice, listUnit, priceView, round2, rateLabel, sizePriceOf } from '../lib/pricing.js';
 import { categoryTree, underCategory, isUnlimited } from '../lib/productCats.js';
 import { publicVariants } from '../lib/variants.js';
 import { stockOn } from '../lib/stock.js';
@@ -27,7 +27,7 @@ export const withMeta = (p, user) => {
   const priced = { ...p, ...view };
   const sorted = [...view.tiers].sort((a, b) => a.min - b.min);
   // Team-only details never leave the workspace.
-  const { resellerTiers, priceLists, recipe, supplierId, supplierPrice, vendors, internalNotes, driveFolder, sourceFileId, rackShelf, sampleLocation, sampleCodes, costPrice, openingStock, ...pub } = priced;
+  const { resellerTiers, priceLists, recipe, clientRef, supplierId, supplierPrice, vendors, internalNotes, driveFolder, sourceFileId, rackShelf, sampleLocation, sampleCodes, costPrice, openingStock, ...pub } = priced;
   const blankSorted = [...(view.blankTiers || [])].sort((a, b) => a.min - b.min);
   const blank = blankSorted.length
     ? { blankMinQty: blankSorted[0].min, blankFrom: unitPrice(priced, blankSorted.at(-1).min, {}, 'blank'), blankStartingAt: unitPrice(priced, blankSorted[0].min, {}, 'blank') }
@@ -38,9 +38,11 @@ export const withMeta = (p, user) => {
     readyNote: readyNote(p),
     ...ratingFor(p.id),
     category: cat ? { id: cat.id, slug: cat.slug, name: cat.name } : null,
-    startingAt: unitPrice(priced, sorted[0]?.min || 1),
-    lowestUnit: unitPrice(priced, sorted.at(-1)?.min || 1),
-    retailLowestUnit: view.retailTiers ? unitPrice(p, [...p.tiers].sort((a, b) => b.min - a.min)[0]?.min || 1) : undefined,
+    // Sold by size (DTF): these are rates per inch, and rateLabel says so.
+    ...(sizePriceOf(p) ? { sizePrice: sizePriceOf(p), rateLabel: rateLabel(p) } : {}),
+    startingAt: listUnit(priced, sorted[0]?.min || 1),
+    lowestUnit: listUnit(priced, sorted.at(-1)?.min || 1),
+    retailLowestUnit: view.retailTiers ? listUnit(p, [...p.tiers].sort((a, b) => b.min - a.min)[0]?.min || 1) : undefined,
     minQty: sorted[0]?.min || 1,
     ...(pub.variants ? { variants: publicVariants(p, priced, stockOn(p)) } : {}),
     inStock: isUnlimited(p) || !stockOn(p) || p.stock >= (sorted[0]?.min || 1),
@@ -55,7 +57,7 @@ export const withMeta = (p, user) => {
 r.get('/settings', async (_req, res) => {
   const out = await getOrLoadWithStampedeGuard('api:settings', 60, async () => {
     const s = getSettings();
-    const keys = ['storeName', 'workspaceName', 'workspaceInitials', 'brandColor', 'logoUrl', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'gstRate', 'currency', 'numberStyle', 'taxName', 'taxLabel', 'freeShippingAbove', 'shippingFee', 'businessDiscount', 'resellerDiscount', 'bulkQuoteMin', 'retailEnabled', 'publicWebUrl', 'announcement', 'announcementCode', 'instagram', 'facebook', 'linkedin', 'gstin', 'stats', 'testimonials', 'upiId', 'bankDetails', 'storeState', 'codEnabled', 'codFee', 'codMaxOrder', 'shippingZones', 'prepaidDiscountPct', 'home', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated'];
+    const keys = ['storeName', 'workspaceName', 'workspaceInitials', 'brandColor', 'logoUrl', 'tagline', 'phone', 'whatsapp', 'email', 'address', 'gstRate', 'currency', 'numberStyle', 'taxName', 'taxLabel', 'freeShippingAbove', 'shippingFee', 'businessDiscount', 'bulkQuoteMin', 'retailEnabled', 'publicWebUrl', 'announcement', 'announcementCode', 'instagram', 'facebook', 'linkedin', 'gstin', 'stats', 'testimonials', 'upiId', 'bankDetails', 'storeState', 'codEnabled', 'codFee', 'codMaxOrder', 'shippingZones', 'prepaidDiscountPct', 'home', 'legalName', 'grievanceName', 'grievanceEmail', 'grievancePhone', 'policyUpdated'];
     return Object.fromEntries(keys.map((k) => [k, s[k]]));
   });
   // Newest / oldest supported Play Store build. 0 means "do not ask anyone to update".

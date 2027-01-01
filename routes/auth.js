@@ -446,7 +446,7 @@ r.put('/me', requireUser, (req, res) => {
   const patch = {};
   for (const k of ['name', 'phone', 'company', 'gstin']) if (k in req.body) patch[k] = clean(req.body[k]);
   if (patch.gstin) patch.gstin = patch.gstin.toUpperCase();
-  if (req.user.accountType !== 'reseller' && ['business', 'personal'].includes(req.body.accountType)) {
+  if (['business', 'personal'].includes(req.user.accountType || 'personal') && ['business', 'personal'].includes(req.body.accountType)) {
     if (req.body.accountType === 'business' && !(patch.company || req.user.company)) return res.status(400).json({ error: 'Add your company name first.' });
     patch.accountType = req.body.accountType;
   }

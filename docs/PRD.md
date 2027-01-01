@@ -22,7 +22,7 @@ Unify custom-printing B2B workflows, corporate gifting client proposal boards, d
 | **Production** | Logo mockup studio/approvals, printing stages, purchase orders, job work, and stock movements. |
 | **Dispatch** | Packing readiness, multi-part shipments, vehicle/LR/e-way bill details, and sample loan returns. |
 | **Viewer** | Read-only visibility across dashboards, stock ledger, and billing analytics. |
-| **Customer / Reseller / Business** | Product catalogue, live pricing tiers, logo mockup canvas preview, cart/checkout, GST invoices, and order tracking. |
+| **Customer / Business** | Product catalogue, live pricing tiers, logo mockup canvas preview, cart/checkout, GST invoices, and order tracking. |
 
 ---
 

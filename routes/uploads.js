@@ -11,7 +11,21 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const UPLOAD_DIR = path.join(__dirname, '..', 'uploads');
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
-const ALLOWED = ['.pdf', '.png', '.jpg', '.jpeg', '.webp', '.svg', '.ai', '.psd', '.cdr', '.eps', '.zip'];
+// Android's gallery saves a resized PNG, WebP or HEIC photo as JPEG but keeps the old name, so a picture is
+// known by its first bytes, never by its name. The stored file gets the ending that matches.
+const PICTURES = ['.png', '.jpg', '.jpeg', '.webp', '.heic', '.heif'];
+export function pictureExt(filePath) {
+  const b = Buffer.alloc(12);
+  const fd = fs.openSync(filePath, 'r');
+  try { fs.readSync(fd, b, 0, 12, 0); } finally { fs.closeSync(fd); }
+  if (b.toString('hex').startsWith('89504e470d0a1a0a')) return '.png';
+  if (b.toString('hex').startsWith('ffd8ff')) return '.jpg';
+  if (b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP') return '.webp';
+  if (b.toString('latin1', 4, 8) === 'ftyp' && /^(hei|hev|mif|msf)/.test(b.toString('latin1', 8, 12))) return '.heic';
+  return '';
+}
+
+const ALLOWED = ['.heic', '.heif', '.pdf', '.png', '.jpg', '.jpeg', '.webp', '.svg', '.ai', '.psd', '.cdr', '.eps', '.zip'];
 
 function verifyAndSanitizeUpload(filePath, ext) {
   const buf = fs.readFileSync(filePath);
@@ -41,16 +55,31 @@ const upload = multer({
   limits: { fileSize: 25 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
     const ok = ALLOWED.includes(path.extname(file.originalname).toLowerCase());
-    cb(ok ? null : new Error(`File type not allowed. Use: ${ALLOWED.join(', ')}`), ok);
+    cb(ok ? null : new Error('This file type cannot be uploaded. Use a JPG, PNG or WebP photo, a PDF, or a design file (AI, PSD, CDR, EPS, SVG, ZIP).'), ok);
   },
 });
 
 const r = Router();
 r.post('/', rateLimit({ tier: 'uploads', windowMs: 10 * 60e3, max: 60 }), (req, res) => {
   upload.single('file')(req, res, async (err) => {
-    if (err) return res.status(400).json({ error: err.message });
+    if (err) return res.status(400).json({ error: err.code === 'LIMIT_FILE_SIZE' ? 'This file is over 25 MB. Please choose a smaller one.' : err.message });
     if (!req.file) return res.status(400).json({ error: 'No file received.' });
-    const ext = path.extname(req.file.originalname).toLowerCase();
+    let ext = path.extname(req.file.originalname).toLowerCase();
+    if (PICTURES.includes(ext)) {
+      const real = pictureExt(req.file.path);
+      if (!real || real === '.heic') {
+        fs.unlink(req.file.path, () => {});
+        return res.status(400).json({ error: real ? 'This iPhone photo (HEIC) cannot be shown on every phone. Please save it as JPG and add it again.' : 'This photo is damaged or not a picture. Please choose another one.' });
+      }
+      if (real !== ext && !(real === '.jpg' && ext === '.jpeg')) {
+        const named = req.file.path.slice(0, -ext.length) + real;
+        fs.renameSync(req.file.path, named);
+        req.file.path = named;
+        req.file.filename = path.basename(named);
+        req.file.originalname = req.file.originalname.slice(0, -ext.length) + real;
+        ext = real;
+      }
+    }
     if (!verifyAndSanitizeUpload(req.file.path, ext)) {
       fs.unlink(req.file.path, () => {});
       return res.status(400).json({ error: 'Uploaded file content does not match its extension.' });

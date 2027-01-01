@@ -48,6 +48,8 @@ initRealtime(server, {
   canWatchOrder: (id, { who }) => { const o = findById('orders', id); return !!o && (who?.staff || !o.userId || o.userId === who?.sub); },
 });
 startLiveUpdates();
+// A 200 MB product video on a slow phone line needs longer than Node's 5 minutes.
+server.requestTimeout = 15 * 60e3;
 
 export const errorTracker = createErrorTracker({
   serviceName: 'app-backend',

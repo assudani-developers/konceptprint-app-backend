@@ -8,7 +8,7 @@ import { runWithSerializedLock } from '../lib/infra/redisClient.js';
 import { allocateInvoiceNumber, invoiceOut, linkOut } from './workspace.js';
 import { canSeeCosts } from '../lib/auth.js';
 import { discountRules } from '../lib/deals.js';
-import { cleanTiers, isPriceList, allPriceLists } from '../lib/productCats.js';
+import { cleanTiers, isPriceList, priceListFor, allPriceLists } from '../lib/productCats.js';
 import { sentPerLine } from '../lib/stock.js';
 import { moneyText } from '../lib/money.js';
 import { hydrateShowcase } from './showcases.js';
@@ -44,7 +44,7 @@ function ensureCustomers() {
       c = insert('customers', {
         name: sc.clientName || sc.company || 'Customer', company: sc.company || '', mobile: sc.phone || '', email: sc.email || '',
         gstin: sc.clientGstin || '', address: '', notes: '',
-        ...(isPriceList(sc.priceList) ? { priceList: sc.priceList } : {}),
+        ...(priceListFor(sc.priceList, sc.priceList) ? { priceList: sc.priceList } : {}),
         source: sc.source === 'whatsapp' || sc.source === 'website' ? sc.source : sc.source === 'catalogue_link' ? 'website' : 'team',
         createdBy: sc.createdBy || '', createdAt: sc.createdAt,
       });
@@ -164,8 +164,8 @@ function allCustomers() {
 // Buyer type = the price list the customer buys at. 'normal' stands for customers with none set.
 const buyerType = (c) => (isPriceList(c?.priceList) ? c.priceList : 'normal');
 
-// Wholesale, reseller, corporate (and the owner's own lists) at a glance: customers, orders and
-// bills, each split into with GST and without GST. ?list=reseller adds that type's bills.
+// Wholesale, corporate (and the owner's own lists) at a glance: customers, orders and
+// bills, each split into with GST and without GST. ?list=corporate adds that type's bills.
 r.get('/segments', (req, res) => {
   const customers = allCustomers();
   const split = () => ({ orders: 0, orderValue: 0, bills: 0, billed: 0 });
@@ -240,14 +240,14 @@ r.get('/', (req, res) => {
   });
 });
 
-function customerFields(b) {
+function customerFields(b, cur = {}) {
   const out = {};
   for (const [k, n] of [['name', 120], ['company', 140], ['email', 120], ['mobile', 30], ['address', 600], ['notes', 2000]]) {
     if (b[k] != null) out[k] = str(b[k], n);
   }
   if (b.gstin != null) out.gstin = str(b.gstin, 20).toUpperCase();
-  // Which price list this customer buys at: wholesale, reseller, corporate or normal ('').
-  if (b.priceList != null) out.priceList = isPriceList(b.priceList) ? b.priceList : '';
+  // Which price list this customer buys at: wholesale, corporate, the owner's own, or normal ('').
+  if (b.priceList != null) out.priceList = priceListFor(b.priceList, cur.priceList);
   if (out.email) out.email = out.email.toLowerCase();
   return out;
 }
@@ -299,7 +299,7 @@ r.put('/:id/rates', (req, res) => {
 r.patch('/:id', (req, res) => {
   const c = findById('customers', req.params.id);
   if (!c) return res.status(404).json({ error: 'Customer not found' });
-  const f = customerFields(req.body || {});
+  const f = customerFields(req.body || {}, c);
   if (f.gstin && !isGstin(f.gstin)) return res.status(400).json({ error: "That GSTIN doesn't look right." });
   if (f.name === '') return res.status(400).json({ error: 'Customer name is required.' });
   const updated = update('customers', c.id, f);

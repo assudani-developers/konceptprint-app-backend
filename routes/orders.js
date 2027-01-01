@@ -6,6 +6,7 @@ import {
 } from '../lib/db.js';
 import { optionalUser, requireUser } from '../lib/auth.js';
 import { buildQuote, financialYear } from '../lib/commerce.js';
+import { OLD_TRADE } from '../lib/pricing.js';
 import { rateLimit } from '../lib/rateLimit.js';
 import { emitRealtime } from '../lib/infra/realtime.js';
 import { runWithSerializedLock } from '../lib/infra/redisClient.js';
@@ -16,8 +17,8 @@ const PAY_METHODS = ['phonepe', 'upi', 'cod', 'credit'];
 
 function checkRetailAccess(user) {
   const settings = getSettings();
-  if (settings.retailEnabled === false && !['business', 'reseller'].includes(user?.accountType)) {
-    return 'Direct retail orders are currently paused. Please use a Business or Reseller account, or create a FlowKase / Bulk Quote.';
+  if (settings.retailEnabled === false && !['business', OLD_TRADE].includes(user?.accountType)) {
+    return 'Direct retail orders are currently paused. Please use a Business account, or create a FlowKase / Bulk Quote.';
   }
   return null;
 }
@@ -77,7 +78,7 @@ r.post('/', optionalUser, rateLimit({ tier: 'order', windowMs: 10 * 60e3, max: 4
         return { statusCode: err.status || 409, body: { error: err.message } };
       }
 
-      const isOrg = ['business', 'reseller'].includes(req.user?.accountType);
+      const isOrg = ['business', OLD_TRADE].includes(req.user?.accountType);
       const now = new Date().toISOString();
       const order = await runWithSerializedLock('app-order-invoice-seq', async () => insert('orders', {
         number: code('KP'),

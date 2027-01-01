@@ -13,8 +13,8 @@ import { stockOn } from '../lib/stock.js';
 import { noteLinkToken, checkNoteToken } from '../lib/notePages.js';
 import { withMeta, isHiddenWhenOut } from './catalog.js';
 import { UPLOAD_DIR } from './uploads.js';
-import { unitPrice, round2 } from '../lib/pricing.js';
-import { withPriceList, isPriceList, cleanTiers } from '../lib/productCats.js';
+import { unitPrice, round2, sizePriceOf, sizedUnit, parseSize, sizeText, sizeProblem, rateLabel, SIZE_KEY } from '../lib/pricing.js';
+import { withPriceList, isPriceList, priceListFor, cleanTiers } from '../lib/productCats.js';
 import { withDeals, dealsFor } from '../lib/deals.js';
 import { quoteTotals, gstMode, quoteExpired, amountInWords, DEFAULT_QUOTE_TERMS, last10, giftBuild } from '../lib/showkaseLogic.js';
 import { rateLimit } from '../lib/rateLimit.js';
@@ -109,7 +109,11 @@ export function hydrateShowcase(sc, user) {
     const together = !!variant && slab !== Math.floor(Number(item.qty) || 1);
     const qty = item.exactQty || together ? Math.max(1, Math.floor(Number(item.qty) || 1)) : Math.max(prod.minQty || 1, Math.floor(Number(item.qty) || prod.minQty || 1));
     const custom = sc.customPrices?.[prod.id];
-    const unit = item.unitOverride != null ? Number(item.unitOverride) : custom != null ? Number(custom) : variant ? variantUnit(raw, prod, variant, Math.max(slab, qty), item.selections || {}) : unitPrice(prod, qty, item.selections || {});
+    // A special price on a product sold by size is a rate per inch, like its list price.
+    // A ready size with its own price (A4) keeps that price.
+    const ready = sizePriceOf(raw) && Number(variant?.price) > 0;
+    const sized = sizePriceOf(raw) && !ready;
+    const unit = item.unitOverride != null ? Number(item.unitOverride) : custom != null && !ready ? (sized ? sizedUnit(raw, custom, item.selections || {}) : Number(custom)) : variant ? variantUnit(raw, prod, variant, Math.max(slab, qty), item.selections || {}) : unitPrice(prod, qty, item.selections || {});
     return {
       ...item,
       lineIndex,
@@ -125,6 +129,7 @@ export function hydrateShowcase(sc, user) {
       ...(variant ? { variantName: variant.name, variantSku: variant.sku || '', belowMin: Math.max(slab, qty) < (prod.minQty || 1) } : {}),
       unitLabel: prod.unitLabel || 'pcs',
       minQty: prod.minQty || 1,
+      ...(sized ? { sizePrice: sizePriceOf(raw), printSize: sizeText(parseSize(item.selections?.[SIZE_KEY])), rateLabel: rateLabel(raw), sizeProblem: item.unitOverride != null ? '' : sizeProblem(raw, item.selections || {}) } : {}),
     };
   }).filter(Boolean);
 
@@ -191,10 +196,19 @@ export function hydrateShowcase(sc, user) {
   };
 }
 
+/** The price list a client buys at, an old retired one included. */
+const clientList = (id) => { const had = findById('customers', id)?.priceList || ''; return priceListFor(had, had); };
+
 // The size / colour picked on a line. Its name labels the line, so two sizes of one product stay two lines.
 function variantOf(i) {
+  const p = findById('products', s(i.productId, 60));
+  const v = variantById(p, s(i.variantId, 60));
+  // Priced by size: the size names the line, so two sizes of one print stay two lines.
+  if (!v && sizePriceOf(p)) {
+    const size = sizeText(parseSize(i.selections?.[SIZE_KEY]));
+    return { ...(i.variantId === undefined ? {} : { variantId: '' }), ...(size ? { lineLabel: size, selections: { ...i.selections, [SIZE_KEY]: size } } : {}) };
+  }
   if (i.variantId === undefined) return {};
-  const v = variantById(findById('products', s(i.productId, 60)), s(i.variantId, 60));
   return v ? { variantId: v.id, lineLabel: s(i.lineLabel, 80) || v.name } : { variantId: '' };
 }
 const LINE_FORM = new Set(['productId', 'qty', 'selections', 'brandingNote', 'mockupUrl', 'mockupStatus', 'mockupFeedback', 'mockupPlacement', 'mockupNotNeeded', 'lineLabel', 'mockupApprovedVia', 'mockupApprovedBy', 'clientUnit', 'unitOverride', 'nameOverride', 'gstOverride', 'hsnOverride', 'exactQty', 'mockupHistory']);
@@ -337,6 +351,7 @@ r.get('/:slug/products-pdf', async (req, res) => {
     customUnit: p.customUnit,
     startingAt: p.startingAt,
     lowestUnit: p.lowestUnit,
+    rateLabel: p.rateLabel || '',
     tiers: p.tiers || [],
     gstRate: p.gstRate ?? s.gstRate ?? 18,
     variants: p.variants || [],
@@ -429,7 +444,7 @@ r.post('/', requireStaff, (req, res) => {
     discountPct: Math.max(0, Math.min(50, Number(b.discountPct) || 0)),
     validityDays: Math.max(1, Math.min(90, Number(b.validityDays) || Number(getSettings().quoteValidityDays) || 14)),
     customerId: s(b.customerId, 60),
-    priceList: isPriceList(b.priceList) ? b.priceList : (isPriceList(findById('customers', s(b.customerId, 60))?.priceList) ? findById('customers', s(b.customerId, 60)).priceList : ''),
+    priceList: isPriceList(b.priceList) ? b.priceList : clientList(s(b.customerId, 60)),
     clientGstin: s(b.clientGstin, 20).toUpperCase(),
     ...(['gst', 'non_gst'].includes(b.billType) ? { billType: b.billType } : {}),
     source: ['whatsapp', 'website', 'team'].includes(b.source) ? b.source : 'team',
@@ -536,7 +551,10 @@ r.patch('/:slug', async (req, res) => {
   }
   // The client asks for a quote: sizes and colours together still have to reach the product's minimum.
   if (!staff && b.submitShortlist === true) {
-    const low = hydrateShowcase(sc, null).shortlist.find((l) => l.belowMin);
+    const mine = hydrateShowcase(sc, null).shortlist;
+    const noSize = mine.find((l) => l.sizeProblem);
+    if (noSize) return res.status(409).json({ error: `${noSize.baseProductName}: ${noSize.sizeProblem}` });
+    const low = mine.find((l) => l.belowMin);
     if (low) return res.status(409).json({ error: `Minimum for ${low.baseProductName} is ${low.minQty} ${low.unitLabel}. Please add more.` });
   }
   const patch = {};
@@ -657,7 +675,7 @@ r.patch('/:slug', async (req, res) => {
   if (staff && typeof b.mockupsOff === 'boolean') patch.mockupsOff = b.mockupsOff;
   if (staff && typeof b.linkClosed === 'boolean') { patch.linkClosed = b.linkClosed; patch.linkClosedAt = b.linkClosed ? new Date().toISOString() : ''; }
   if (b.submitShortlist === true) patch.shortlistSubmittedAt = new Date().toISOString();
-  if (staff && 'priceList' in b) patch.priceList = isPriceList(b.priceList) ? b.priceList : '';
+  if (staff && 'priceList' in b) patch.priceList = priceListFor(b.priceList, sc.priceList);
   if ('discountPct' in b) patch.discountPct = Math.max(0, Math.min(50, Number(b.discountPct) || 0));
   if (Array.isArray(b.productIds)) patch.productIds = b.productIds.map((x) => s(x, 60)).filter(Boolean);
   if (Array.isArray(b.giftBoxIds)) patch.giftBoxIds = b.giftBoxIds.map((x) => s(x, 60)).filter(Boolean);

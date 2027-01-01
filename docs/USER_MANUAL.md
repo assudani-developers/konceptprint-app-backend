@@ -41,7 +41,10 @@
 
 ### E. Catalogue Sheet & PDF/Image OCR Import
 - **Sheet view:** Bulk edit selling rates, MOQ slabs, and GST/Non-GST stock like a spreadsheet.
-- **CSV / PDF import:** Upload `.csv` spreadsheets or upload a supplier **PDF / Photo catalogue** using the built-in free OCR parser to preview, verify, and import products cleanly.
+- **CSV / PDF import:** Upload a `.csv` sheet or any supplier **PDF or photo**. What is read becomes drafts you can correct. For the rest, tap **Mark on a page**, draw a box around the product and type its price. Without a price it is saved as a draft that clients cannot see.
+- **Videos:** Up to 2 per product, 60 seconds and 200 MB each. They are made small on the server and also play on the product's link.
+- **DTF price by size:** In the product form choose **By size (DTF)** and enter the rate per inch. The client types width and height; cart, order, quote and bill use the same price.
+- **See as customer:** On every product card. It only shows the product, separate from Edit.
 
 ### F. Backups & Privacy Compliance
 - Automated gzipped database backups run every 6 hours, and Owners can trigger instant snapshots under Workspace Backup.

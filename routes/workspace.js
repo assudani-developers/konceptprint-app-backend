@@ -7,9 +7,10 @@ import {
   getSettings, setSettings, getRoot, patchRoot, withTransaction, atomicStockDelta, atomicPoTransition, upsertRowDirect,
   getRolesMatrix, getErrorLogs, getSnapshot,
 } from '../lib/db.js';
-import { withMeta } from './catalog.js';
+import { withMeta, isHiddenWhenOut } from './catalog.js';
 import { linkProductsFor } from '../lib/cataloguePage.js';
-import { parseCatalogueUpload } from '../lib/catalogueOcr.js';
+import { parseCatalogueUpload, cataloguePage, catalogueCrop } from '../lib/catalogueOcr.js';
+import { localFile } from '../lib/media.js';
 import { optionalUser, requireManager, canSeeCosts, WORKSPACE_ROLES } from '../lib/auth.js';
 import { emitRealtime } from '../lib/infra/realtime.js';
 import { runJsonBackup } from '../lib/infra/backup.js';
@@ -26,10 +27,14 @@ import { UPLOAD_DIR } from './uploads.js';
 import { ocrImageBuffer } from '../lib/catalogueOcr.js';
 import bcrypt from 'bcryptjs';
 import { randomBytes } from 'crypto';
-import { unitPrice } from '../lib/pricing.js';
+import { unitPrice, listUnit, cleanSizePrice, sizePriceOf, sizeProblem, rateLabel } from '../lib/pricing.js';
+import { productLimits, PRODUCT_PHOTO } from '../lib/limits.js';
+import { cleanVideos, videosProblem, videoUpload, shrinkVideo } from '../lib/productVideo.js';
+import { startJob, jobFor, waitingIn } from '../lib/jobs.js';
+import { noteLinkToken } from '../lib/notePages.js';
 import { cleanRule, dealsFor, discountRules, withDeals } from '../lib/deals.js';
 import { vendorsOf, vendorsOut, vendorPatch, vendorLine, linkVendor, unlinkVendor, supplierByName } from '../lib/vendors.js';
-import { withPriceList, catIdsOf, inCategory, categoryTree, underCategory, cleanParent, normCatIds, cleanPriceLists, isUnlimited, allPriceLists, cleanCustomLists, isPriceList } from '../lib/productCats.js';
+import { withPriceList, catIdsOf, inCategory, categoryTree, underCategory, cleanParent, normCatIds, cleanPriceLists, isUnlimited, allPriceLists, cleanCustomLists, keepRetiredList, priceListFor, RETIRED_LIST } from '../lib/productCats.js';
 import { publicShowcase } from '../lib/showcaseAccess.js';
 import { stockOn, moveVariants, takeForDispatch, putBack, sentPerLine } from '../lib/stock.js';
 import { variantById, variantUnit } from '../lib/variants.js';
@@ -275,45 +280,55 @@ function logActivity(action, item = '', ref = '', customer = '', by = 'Owner') {
   insert('activities', { action, item, ref, customer, by, at: new Date().toISOString() });
 }
 
+// "1,200", "₹ 1,200.50" and 1200.5 are all fine to type. Anything else is not a number.
+const typed = (v) => (typeof v === 'string' ? (v.replace(/[₹,\s]/g, '') === '' ? Number.NaN : Number(v.replace(/[₹,\s]/g, ''))) : v == null ? Number.NaN : Number(v));
+
+/** { product } or { error, field }: `field` tells the form where to show the message. */
 export function buildNewProduct(body, categories = col('categories'), products = col('products')) {
   const name = str(body.name, 160);
   const categoryId = str(body.categoryId, 80) || (Array.isArray(body.categoryIds) ? str(body.categoryIds[0], 80) : '');
   const category = categories.find((c) => c.id === categoryId && c.active !== false);
-  if (!name || !category) return { error: 'Product name and an active category are required.' };
-  if (!Array.isArray(body.tiers) || body.tiers.length === 0) return { error: 'Add at least one quantity price tier.' };
+  if (!name) return { error: 'Enter a product name.', field: 'name' };
+  if (!category) return { error: 'Choose an active category.', field: 'category' };
+  if (!Array.isArray(body.tiers) || body.tiers.length === 0) return { error: 'Enter a price.', field: 'price' };
 
   if (body.tiers.some((tier) => !tier || typeof tier !== 'object')) {
-    return { error: 'Price tiers must contain a minimum quantity and unit price.' };
+    return { error: 'Price tiers must contain a minimum quantity and unit price.', field: 'slabs' };
   }
   const tiers = body.tiers.map((tier) => ({
-    min: Number(tier.min),
-    price: tier.price == null || tier.price === '' ? Number.NaN : Number(tier.price),
+    min: typed(tier.min),
+    price: typed(tier.price),
   }));
   if (tiers.some((tier) => !Number.isInteger(tier.min) || tier.min < 1 || !Number.isFinite(tier.price) || tier.price < 0)) {
-    return { error: 'Each price tier needs a quantity of 1 or more and a non-negative price.' };
+    return { error: 'Each price tier needs a quantity of 1 or more and a non-negative price.', field: body.tiers.length > 1 ? 'slabs' : 'price' };
   }
   tiers.sort((a, b) => a.min - b.min);
   if (tiers.some((tier, i) => i > 0 && tier.min === tiers[i - 1].min)) {
-    return { error: 'Quantity tiers must use different minimum quantities.' };
+    return { error: 'Quantity tiers must use different minimum quantities.', field: 'slabs' };
   }
+  const badVideos = videosProblem(body.videos);
+  if (badVideos) return { error: badVideos, field: 'videos' };
 
-  const slug = slugify(str(body.slug, 120) || name) || `product-${Date.now().toString(36)}`;
-  if (products.some((product) => product.slug === slug)) return { error: 'Another product already uses this URL slug.' };
+  // Two products may share a name ("Steel Bottle" from two vendors): the link address gets a number instead.
+  const base = slugify(str(body.slug, 120) || name) || `product-${Date.now().toString(36)}`;
+  const taken = new Set(products.map((product) => product.slug));
+  let slug = base;
+  for (let n = 2; taken.has(slug); n++) slug = `${base}-${n}`;
   const sku = str(body.sku, 60) || code('KP');
-  if (products.some((product) => product.sku?.toLowerCase() === sku.toLowerCase())) return { error: 'That SKU is already in use.' };
+  if (products.some((product) => product.sku?.toLowerCase() === sku.toLowerCase())) return { error: 'That SKU is already in use.', field: 'sku' };
 
-  const rawGst = body.gstStock == null || body.gstStock === '' ? null : Number(body.gstStock);
-  const rawNonGst = body.nonGstStock == null || body.nonGstStock === '' ? null : Number(body.nonGstStock);
-  const rawStock = body.stock == null || body.stock === '' ? 0 : Number(body.stock);
-  const lowStock = body.lowStock == null || body.lowStock === '' ? 0 : Number(body.lowStock);
+  const rawGst = body.gstStock == null || body.gstStock === '' ? null : typed(body.gstStock);
+  const rawNonGst = body.nonGstStock == null || body.nonGstStock === '' ? null : typed(body.nonGstStock);
+  const rawStock = body.stock == null || body.stock === '' ? 0 : typed(body.stock);
+  const lowStock = body.lowStock == null || body.lowStock === '' ? 0 : typed(body.lowStock);
   const gstStock = rawGst != null ? rawGst : (rawNonGst != null ? 0 : rawStock);
   const nonGstStock = rawNonGst != null ? rawNonGst : 0;
   const stock = gstStock + nonGstStock;
   if (!Number.isInteger(gstStock) || gstStock < 0 || !Number.isInteger(nonGstStock) || nonGstStock < 0 || !Number.isInteger(lowStock) || lowStock < 0) {
-    return { error: 'Stock and low-stock alert quantities must be whole numbers of zero or more.' };
+    return { error: 'Stock and low-stock alert quantities must be whole numbers of zero or more.', field: 'stock' };
   }
   const images = Array.isArray(body.images)
-    ? body.images.filter((image) => typeof image === 'string' && image.trim()).slice(0, 12).map((image) => str(image, 500))
+    ? body.images.filter((image) => typeof image === 'string' && image.trim()).slice(0, PRODUCT_PHOTO.maxCount).map((image) => str(image, 500))
     : [];
   return {
     product: {
@@ -379,8 +394,11 @@ export function productExtras(b = {}, { canSeeCosts: managers = true, cur } = {}
   if (b.whenOut != null) out.whenOut = ['show', 'hide', 'ready'].includes(b.whenOut) ? b.whenOut : 'show';
   if (b.readyInDays != null) out.readyInDays = Math.max(0, Math.min(365, Math.floor(num(b.readyInDays, 0))));
   if (Array.isArray(b.sampleCodes)) out.sampleCodes = b.sampleCodes.map((x) => str(x, 40)).filter(Boolean).slice(0, 60);
-  // Same product, different prices for wholesale / reseller / corporate buyers.
-  if (b.priceLists != null) out.priceLists = cleanPriceLists(b.priceLists);
+  if (Array.isArray(b.videos)) out.videos = cleanVideos(b.videos);
+  // Priced by size (DTF print): the price is a rate per inch. null goes back to a price per piece.
+  if (b.sizePrice !== undefined) out.sizePrice = cleanSizePrice(b.sizePrice);
+  // Same product, different prices for wholesale / corporate buyers.
+  if (b.priceLists != null) out.priceLists = cleanPriceLists(b.priceLists, cur?.priceLists);
   // "Made by us": no stock limit, it never runs out. Raw material: bought in, used to make products.
   if (b.unlimitedStock != null) out.unlimitedStock = !!b.unlimitedStock;
   if (b.kind != null) out.kind = b.kind === 'raw' ? 'raw' : 'product';
@@ -406,7 +424,9 @@ export function workspaceProduct(p, managers) {
     categoryIds: catIdsOf(p),
     unlimitedStock: isUnlimited(p),
     kind: p.kind === 'raw' ? 'raw' : 'product',
-    priceLists: p.priceLists || {},
+    priceLists: Object.fromEntries(Object.entries(p.priceLists || {}).filter(([k]) => k !== RETIRED_LIST)),
+    videos: p.videos || [],
+    ...(sizePriceOf(p) ? { rateLabel: rateLabel(p) } : {}),
     publicCatalogue: p.publicCatalogue !== false,
     minQty: [...(p.tiers || [])].sort((a, b) => a.min - b.min)[0]?.min || 1,
     ...(managers ? { supplierId: supplierId || '', supplierPrice: supplierPrice ?? null, supplierName: sup?.name || '', supplierPhone: sup?.phone || '', vendors: vendorsOut(p), boughtFrom: boughtFrom(p) } : {}),
@@ -434,17 +454,19 @@ function boughtFrom(p) {
 }
 export { BRANDING_DEFAULT };
 
-export function buildProductBatch(rows, categories = col('categories'), products = col('products')) {
+export function buildProductBatch(rows, categories = col('categories'), products = col('products'), { partial = false } = {}) {
   if (!Array.isArray(rows) || rows.length === 0) return { error: 'Choose a CSV with at least one product row.' };
   if (rows.length > 200) return { error: 'A single import can contain at most 200 products.' };
 
   const additions = [];
+  const failed = [];
   for (let i = 0; i < rows.length; i++) {
     const result = buildNewProduct(rows[i] || {}, categories, [...products, ...additions]);
+    if (result.error && partial) { failed.push({ index: i, error: result.error, field: result.field || '' }); continue; }
     if (result.error) return { error: `Row ${i + 2}: ${result.error}` };
     additions.push(result.product);
   }
-  return { products: additions };
+  return partial ? { products: additions, failed } : { products: additions };
 }
 
 function settingsPayload(s) {
@@ -458,7 +480,6 @@ function settingsPayload(s) {
     retailEnabled: s.retailEnabled !== false,
     publicWebUrl: s.publicWebUrl || '',
     businessDiscount: s.businessDiscount ?? 10,
-    resellerDiscount: s.resellerDiscount ?? 20,
     contactPerson: s.contactPerson || '',
     whatsapp: s.whatsapp || '',
     phone: s.phone || s.whatsapp || '',
@@ -480,7 +501,7 @@ function settingsPayload(s) {
     samplePickupDays: s.samplePickupDays ?? 15,
     sampleOverdueDays: s.sampleOverdueDays ?? 3,
     sampleLimit: Math.max(0, Math.floor(num(s.sampleLimit, 0))),
-    customPriceLists: Array.isArray(s.customPriceLists) ? s.customPriceLists : [],
+    customPriceLists: (Array.isArray(s.customPriceLists) ? s.customPriceLists : []).filter((l) => l.id !== RETIRED_LIST),
     dailySummary: !!s.dailySummary,
     dailySummaryTo: s.dailySummaryTo || '',
     combineVariantsForSlabs: s.combineVariantsForSlabs !== false,
@@ -553,6 +574,7 @@ r.get('/', optionalUser, (req, res) => {
     reports: managers ? buildReports() : { ...buildReports(), poSpend: null, estimatedMarginPct: null },
     leadOptions: { stages: LEAD_STAGES, sources: LEAD_SOURCES },
     roles: WORKSPACE_ROLES,
+    limits: productLimits(),
   });
 });
 
@@ -738,7 +760,7 @@ r.delete('/leads/:id', (req, res) => res.json({ ok: remove('leads', req.params.i
 // Step 1 of an import: read an .xlsx / .csv and guess which column is which.
 r.post('/leads/import/read', (req, res) => {
   ocrUpload.single('file')(req, res, (uploadErr) => {
-    if (uploadErr) return res.status(400).json({ error: uploadErr.message || 'File upload failed.' });
+    if (uploadErr) return res.status(400).json({ error: uploadErr.code === 'LIMIT_FILE_SIZE' ? 'This file is over 60 MB. Please split the PDF or send a smaller one.' : uploadErr.message || 'File upload failed.' });
     if (!req.file?.buffer) return res.status(400).json({ error: 'Choose an Excel (.xlsx) or CSV file.' });
     keepBuffer(req.file.buffer, req.file.originalname || 'enquiries.xlsx', { by: staffName(req), source: 'lead_import' });
     let rows;
@@ -1685,11 +1707,15 @@ r.post('/products', optionalUser, (req, res) => {
       body.categoryId = createdCat.id;
     }
   }
+  // The same form sent twice on a slow line: answer with the product that was already saved.
+  const ref = str(body.clientRef, 80);
+  const sent = ref && col('products').find((p) => p.clientRef === ref);
+  if (sent) return res.json({ ...withMeta(sent, req.user), ...workspaceProduct(sent, canSeeCosts(req.staff)) });
   const result = buildNewProduct(body);
-  if (result.error) return res.status(400).json({ error: result.error });
+  if (result.error) return res.status(400).json(result);
 
   const fileId = findById('files', str(body.sourceFileId, 60))?.id || '';
-  const product = insert('products', { ...result.product, ...(fileId ? { sourceFileId: fileId } : {}) });
+  const product = insert('products', { ...result.product, ...(ref ? { clientRef: ref } : {}), ...(fileId ? { sourceFileId: fileId } : {}) });
   linkProducts(fileId, [product.id]);
   if (product.trackStock && product.gstStock > 0) {
     insert('stockMoves', {
@@ -1730,7 +1756,9 @@ r.post('/products', optionalUser, (req, res) => {
 });
 r.post('/products/import', optionalUser, (req, res) => {
   if (!canSeeCosts(req.staff) && Array.isArray(req.body?.products)) for (const x of req.body.products) if (x) { delete x.supplierId; delete x.supplierPrice; delete x.vendors; }
-  const result = buildProductBatch(req.body?.products);
+  // partial: good rows are saved, the others come back with what is wrong in each.
+  const partial = req.body?.partial === true;
+  const result = buildProductBatch(req.body?.products, undefined, undefined, { partial });
   if (result.error) return res.status(400).json({ error: result.error });
 
   const fileId = findById('files', str(req.body?.sourceFileId, 60))?.id || '';
@@ -1753,7 +1781,7 @@ r.post('/products/import', optionalUser, (req, res) => {
     }
   }
   logActivity('Products imported', `${created.length} products`, '', '', req.user?.name || 'Workspace owner');
-  res.status(201).json({ products: created.map((product) => withMeta(product, req.user)), count: created.length });
+  res.status(201).json({ products: created.map((product) => withMeta(product, req.user)), count: created.length, ...(partial ? { failed: result.failed } : {}) });
 });
 
 r.put('/products/bulk', optionalUser, (req, res) => {
@@ -1864,42 +1892,104 @@ r.put('/products/bulk', optionalUser, (req, res) => {
   });
 });
 
+// ---- Product videos: sent once, shrunk on the server, only the small copy is kept ----
+const jobOwner = (req) => String(req.staff?.id || req.user?.id || '');
+r.get('/jobs/:id', (req, res) => {
+  const j = jobFor(req.params.id, jobOwner(req));
+  if (!j) return res.status(404).json({ error: 'This work was interrupted. Please add the file again.' });
+  res.json(j);
+});
+r.post('/products/videos', (req, res) => {
+  if (waitingIn('video') >= 5) return res.status(429).json({ error: 'Other videos are being prepared. Please try again in a minute.' });
+  req.setTimeout?.(12 * 60e3);
+  videoUpload(req, res, (err) => {
+    if (err) {
+      return res.status(400).json({ field: 'videos', error: err.code === 'LIMIT_FILE_SIZE' ? `This video is over ${productLimits().video.maxUploadMb} MB. Please send a shorter one.` : err.friendly ? err.message : 'The video did not arrive fully. Please try again.' });
+    }
+    if (!req.file) return res.status(400).json({ error: 'Choose a video file.', field: 'videos' });
+    const { path: file, originalname } = req.file;
+    const by = staffName(req);
+    const job = startJob('video', jobOwner(req), (progress) => shrinkVideo(file, str(originalname, 160), by, progress));
+    res.status(202).json({ jobId: job.id });
+  });
+});
+
+// The product exactly as a client gets it, a hidden or draft one included, with the reasons clients can't see it.
+r.get('/products/:id/customer-view', (req, res) => {
+  const p = findById('products', req.params.id) || col('products').find((x) => x.slug === req.params.id);
+  if (!p) return res.status(404).json({ error: 'Product not found' });
+  const base = `${req.headers['x-forwarded-proto'] || req.protocol}://${req.headers['x-forwarded-host'] || req.get('host')}`;
+  const why = [];
+  if (p.active === false) why.push('This product is a draft. Clients cannot open it until you make it Active.');
+  else if (p.publicCatalogue === false) why.push('Hidden from the public catalogue. Only someone with its own link can open it.');
+  if (!(num([...(p.tiers || [])].sort((a, b) => a.min - b.min)[0]?.price, 0) > 0)) why.push('No price is set. Clients see "Price on request".');
+  if (!p.images?.length) why.push('No photo yet.');
+  if (isHiddenWhenOut(p)) why.push('Out of stock and set to hide, so it is not in your links right now.');
+  res.json({ product: withMeta(p, null), notes: why, linkUrl: `${base}/p/${encodeURIComponent(p.slug || p.id)}?view=${encodeURIComponent(noteLinkToken('product-view', p.id))}` });
+});
+
 r.post('/products/ocr-parse', (req, res, next) => {
   ocrUpload.single('file')(req, res, async (uploadErr) => {
     if (uploadErr) {
-      return res.status(400).json({ error: uploadErr.message || 'File upload failed.' });
+      return res.status(400).json({ error: uploadErr.code === 'LIMIT_FILE_SIZE' ? 'This file is over 60 MB. Please split the PDF or send a smaller one.' : uploadErr.message || 'File upload failed.' });
     }
-    try {
-      if (!req.file?.buffer) {
-        return res.status(400).json({ error: 'Upload a PDF or catalogue image (PNG, JPG, WEBP).' });
-      }
-      const categories = col('categories');
-      const result = await parseCatalogueUpload({
-        buffer: req.file.buffer,
-        filename: req.file.originalname,
-        categories,
-        fallbackCategoryId: str(req.body?.categoryId, 80),
-      });
-      const supplier = canSeeCosts(req.staff) ? findById('suppliers', str(req.body?.supplierId, 60)) : null;
-      const kept = keepBuffer(req.file.buffer, req.file.originalname || 'catalogue.pdf', { by: staffName(req), source: 'catalogue_import', note: supplier?.name || '' });
-      if (result.error) return res.status(400).json({ error: result.error, fileUrl: kept.url });
-      res.json({
+    if (!req.file?.buffer) return res.status(400).json({ error: 'Upload a PDF or catalogue image (PNG, JPG, WEBP).' });
+    const { buffer, originalname } = req.file;
+    const categoryId = str(req.body?.categoryId, 80);
+    const supplier = canSeeCosts(req.staff) ? findById('suppliers', str(req.body?.supplierId, 60)) : null;
+    const by = staffName(req);
+    const read = async () => {
+      const kept = keepBuffer(buffer, originalname || 'catalogue.pdf', { by, source: 'catalogue_import', note: supplier?.name || '' });
+      const result = await parseCatalogueUpload({ buffer, filename: originalname, categories: col('categories'), fallbackCategoryId: categoryId });
+      if (result.error) return { error: result.error, fileUrl: kept.url };
+      const have = new Map(col('products').map((p) => [String(p.name || '').trim().toLowerCase(), p.id]));
+      return {
         ok: true,
         fileId: kept.id,
         fileUrl: kept.url,
         method: result.method,
         rawText: result.rawText,
-        items: result.items,
+        // Importing the same catalogue twice: say which ones are already there.
+        items: result.items.map((i) => (have.has(i.name.toLowerCase()) ? { ...i, existingId: have.get(i.name.toLowerCase()) } : i)),
         count: result.items.length,
         pages: result.pages || 0,
+        emptyPages: result.emptyPages || [],
         title: result.title || '',
         suggestedCategory: result.suggestedCategory || '',
         suggestedCategoryId: result.suggestedCategoryId || '',
-      });
+      };
+    };
+    // A big catalogue takes minutes; the newer app asks for a job and never sits on one long request.
+    if (req.query.job === '1') return res.status(202).json({ jobId: startJob('catalogue', jobOwner(req), read).id });
+    try {
+      const out = await read();
+      res.status(out.error ? 400 : 200).json(out);
     } catch (err) {
       next(err);
     }
   });
+});
+
+// A page of an imported PDF, and a product photo marked on it by hand.
+const importedFile = (id) => { const f = findById('files', str(id, 60)); return f?.source === 'catalogue_import' ? localFile(f.url) : ''; };
+r.get('/products/catalogue-page', async (req, res, next) => {
+  try {
+    const file = importedFile(req.query.fileId);
+    const page = Math.max(1, Math.min(500, Math.floor(num(req.query.page, 1))));
+    const pic = file ? await cataloguePage(file, page) : '';
+    if (!pic) return res.status(404).json({ error: 'This page could not be opened.' });
+    res.set('Cache-Control', 'private, max-age=600').type('jpg').send(await fs.promises.readFile(pic));
+  } catch (err) { next(err); }
+});
+r.post('/products/catalogue-crop', async (req, res, next) => {
+  try {
+    const file = importedFile(req.body?.fileId);
+    const box = (Array.isArray(req.body?.box) ? req.body.box : []).map(Number);
+    if (!file) return res.status(404).json({ error: 'This PDF is not here any more. Please add it again.' });
+    if (box.length !== 4 || box.some((v) => !(v >= 0 && v <= 1))) return res.status(400).json({ error: 'Mark the product on the page first.' });
+    const out = await catalogueCrop(file, Math.max(1, Math.floor(num(req.body.page, 1))), box);
+    res.status(out.error ? 400 : 200).json(out);
+  } catch (err) { next(err); }
 });
 
 // Product photos from a shared Google Drive file or folder.
@@ -2505,12 +2595,12 @@ r.put('/settings', ownerOrAdmin, (req, res) => {
   for (const k of ['retailEnabled', 'cgstSgst', 'roundOff', 'trackStock', 'productionTracking', 'combineVariantsForSlabs', 'watermarkPhotos', 'clientMockups', 'designersSeeContact', 'requireTwoFactor', 'dailySummary']) {
     if (typeof req.body[k] === 'boolean') patch[k] = req.body[k];
   }
-  for (const k of ['businessDiscount', 'resellerDiscount', 'gstRate', 'quoteValidityDays', 'samplePickupDays', 'sampleOverdueDays', 'sampleLimit', 'paymentDueDays', 'gstBillNextNumber', 'nonGstBillNextNumber', 'smtpPort']) {
+  for (const k of ['businessDiscount', 'gstRate', 'quoteValidityDays', 'samplePickupDays', 'sampleOverdueDays', 'sampleLimit', 'paymentDueDays', 'gstBillNextNumber', 'nonGstBillNextNumber', 'smtpPort']) {
     if (req.body[k] != null) patch[k] = num(req.body[k], 0);
   }
   if (patch.gstBillNextNumber != null) patch.gstBillNextNumber = Math.max(1, Math.floor(patch.gstBillNextNumber));
   if (patch.nonGstBillNextNumber != null) patch.nonGstBillNextNumber = Math.max(1, Math.floor(patch.nonGstBillNextNumber));
-  if (Array.isArray(req.body.customPriceLists)) patch.customPriceLists = cleanCustomLists(req.body.customPriceLists);
+  if (Array.isArray(req.body.customPriceLists)) patch.customPriceLists = keepRetiredList(cleanCustomLists(req.body.customPriceLists));
   if (Array.isArray(req.body.variantOptions)) patch.variantOptions = req.body.variantOptions.slice(0, 20);
   if (Array.isArray(req.body.brandingMethods)) patch.brandingMethods = req.body.brandingMethods.map((x) => str(x, 60)).filter(Boolean).slice(0, 30);
 
@@ -2707,11 +2797,13 @@ r.patch('/products/:id', async (req, res) => {
   const p = findById('products', req.params.id);
   if (!p) return res.status(404).json({ error: 'Product not found' });
   const b = req.body || {};
+  const badVideos = videosProblem(b.videos);
+  if (badVideos) return res.status(400).json({ error: badVideos, field: 'videos' });
   const patch = productExtras(b, { canSeeCosts: canSeeCosts(req.staff), cur: p });
-  for (const [k, n] of [['name', 160], ['short', 240], ['description', 3000], ['unitLabel', 20], ['turnaround', 80]]) if (b[k] != null && str(b[k], n)) patch[k] = str(b[k], n);
+  for (const [k, n] of [['name', 160], ['short', 240], ['description', 3000], ['unitLabel', 20], ['turnaround', 80]]) if (b[k] != null && (str(b[k], n) || ['short', 'description'].includes(k))) patch[k] = str(b[k], n);
   if (b.sku != null) {
     const sku = str(b.sku, 60);
-    if (sku && col('products').some((x) => x.id !== p.id && String(x.sku || '').toLowerCase() === sku.toLowerCase())) return res.status(409).json({ error: 'That SKU is already in use.' });
+    if (sku && col('products').some((x) => x.id !== p.id && String(x.sku || '').toLowerCase() === sku.toLowerCase())) return res.status(409).json({ error: 'That SKU is already in use.', field: 'sku' });
     if (sku) patch.sku = sku;
   }
   if (b.newCategoryName && str(b.newCategoryName, 80)) {
@@ -2719,7 +2811,7 @@ r.patch('/products/:id', async (req, res) => {
     const ex = col('categories').find((c) => c.name.toLowerCase() === cn.toLowerCase());
     patch.categoryId = ex ? ex.id : insert('categories', { name: cn, slug: slugify(cn) || `cat-${Date.now().toString(36)}`, active: true, order: col('categories').length + 1 }).id;
   } else if (b.categoryId != null) {
-    if (!col('categories').some((c) => c.id === b.categoryId)) return res.status(400).json({ error: 'Pick a valid category.' });
+    if (!col('categories').some((c) => c.id === b.categoryId)) return res.status(400).json({ error: 'Choose an active category.', field: 'category' });
     patch.categoryId = b.categoryId;
   }
   if (Array.isArray(b.categoryIds)) {
@@ -2734,10 +2826,10 @@ r.patch('/products/:id', async (req, res) => {
   for (const k of ['active', 'featured', 'trackStock']) if (b[k] != null) patch[k] = !!b[k];
   if (patch.unlimitedStock === true) patch.trackStock = false;
   if (b.lowStock != null) patch.lowStock = Math.max(0, Math.floor(num(b.lowStock, 0)));
-  if (Array.isArray(b.images)) patch.images = b.images.filter((x) => typeof x === 'string' && x.trim()).slice(0, 12).map((x) => str(x, 500));
+  if (Array.isArray(b.images)) patch.images = b.images.filter((x) => typeof x === 'string' && x.trim()).slice(0, PRODUCT_PHOTO.maxCount).map((x) => str(x, 500));
   if (Array.isArray(b.tiers) && b.tiers.length) {
-    const tiers = b.tiers.map((t) => ({ min: Math.floor(num(t?.min, 0)), price: num(t?.price, -1) })).filter((t) => t.min >= 1 && t.price >= 0).sort((x, y) => x.min - y.min);
-    if (!tiers.length || tiers.some((t, i) => i && t.min === tiers[i - 1].min)) return res.status(400).json({ error: 'Price slabs need different quantities of 1 or more and a price.' });
+    const tiers = b.tiers.map((t) => ({ min: Math.floor(num(typed(t?.min), 0)), price: num(typed(t?.price), -1) })).filter((t) => t.min >= 1 && t.price >= 0).sort((x, y) => x.min - y.min);
+    if (!tiers.length || tiers.some((t, i) => i && t.min === tiers[i - 1].min)) return res.status(400).json({ error: 'Price slabs need different quantities of 1 or more and a price.', field: b.tiers.length > 1 ? 'slabs' : 'price' });
     patch.tiers = tiers; patch.quantities = tiers.map((t) => t.min);
   }
   // Stock correction is logged in the ledger, never set silently.
@@ -2891,7 +2983,9 @@ r.post('/price-check', (req, res) => {
     const qty = Math.max(1, Math.floor(num(i.qty, 1)));
     const mine = withDeals(withPriceList(p, c?.priceList), deals);
     const v = variantById(p, str(i.variantId, 60));
-    return { productId: p.id, ...(v ? { variantId: v.id } : {}), qty, unit: v ? variantUnit(p, mine, v, qty) : unitPrice(mine, qty), listUnit: v ? variantUnit(p, p, v, qty) : unitPrice(p, qty), source: mine.priceSource || (c?.priceList && p.priceLists?.[c.priceList]?.length ? 'price list' : '') };
+    const sel = i.selections && typeof i.selections === 'object' ? i.selections : {};
+    const problem = v && Number(v.price) > 0 ? '' : sizeProblem(p, sel);
+    return { productId: p.id, ...(v ? { variantId: v.id } : {}), qty, ...(sizePriceOf(p) ? { selections: sel, rate: listUnit(mine, qty), rateLabel: rateLabel(p), problem } : {}), unit: v ? variantUnit(p, mine, v, qty, sel) : unitPrice(mine, qty, sel), listUnit: v ? variantUnit(p, p, v, qty, sel) : unitPrice(p, qty, sel), source: mine.priceSource || (c?.priceList && p.priceLists?.[c.priceList]?.length ? 'price list' : '') };
   }).filter(Boolean);
   res.json({ items });
 });
@@ -2899,7 +2993,7 @@ r.post('/price-check', (req, res) => {
 // ---- Catalogue links: public links per kind of product (Diaries, Pens, Diwali gifts…) ----
 // clientGone: made for a client who was deleted since, so no client page shows it any more.
 export const linkOut = (l) => ({ ...l, productCount: linkProductsFor(l).length, ...(l.customerId && !findById('customers', l.customerId) ? { clientGone: true } : {}) });
-function linkFields(b) {
+function linkFields(b, cur = {}) {
   const out = {};
   if (b.name != null) out.name = str(b.name, 80);
   if (b.intro != null) out.intro = str(b.intro, 400);
@@ -2910,7 +3004,7 @@ function linkFields(b) {
   if (b.priceMode != null) out.priceMode = ['list', 'markup', 'discount'].includes(b.priceMode) ? b.priceMode : 'list';
   if (b.pricePct != null) out.pricePct = Math.max(0, Math.min(out.priceMode === 'discount' || b.priceMode === 'discount' ? 90 : 300, num(b.pricePct, 0)));
   for (const k of ['minPrice', 'maxPrice']) if (b[k] != null) out[k] = Math.max(0, num(b[k], 0));
-  if (b.priceList != null) out.priceList = isPriceList(b.priceList) ? b.priceList : '';
+  if (b.priceList != null) out.priceList = priceListFor(b.priceList, cur.priceList);
   return out;
 }
 r.get('/catalogue-links', (_req, res) => res.json(col('catalogueLinks').map(linkOut)));
@@ -2963,7 +3057,7 @@ r.post('/catalogue-links/per-category', (req, res) => {
   res.json({ made: made.length, links: made });
 });
 r.patch('/catalogue-links/:id', (req, res) => {
-  const updated = update('catalogueLinks', req.params.id, linkFields(req.body || {}));
+  const updated = update('catalogueLinks', req.params.id, linkFields(req.body || {}, findById('catalogueLinks', req.params.id) || {}));
   if (!updated) return res.status(404).json({ error: 'Link not found' });
   res.json(linkOut(updated));
 });

@@ -57,12 +57,12 @@ test('rejects blank prices and invalid stock quantities', () => {
   );
 });
 
-test('rejects duplicate slugs and SKUs', () => {
+test('two products may share a name: the link address gets a number; a repeated SKU is refused', () => {
   const existing = [{ slug: 'executive-gift-box', sku: 'KP-001' }];
 
-  assert.match(
-    buildNewProduct({ name: 'Executive Gift Box', categoryId: 'cat-gifts', tiers: [{ min: 1, price: 10 }] }, categories, existing).error,
-    /URL slug/,
+  assert.equal(
+    buildNewProduct({ name: 'Executive Gift Box', categoryId: 'cat-gifts', tiers: [{ min: 1, price: 10 }] }, categories, existing).product.slug,
+    'executive-gift-box-2',
   );
   assert.match(
     buildNewProduct({ name: 'New Product', categoryId: 'cat-gifts', sku: 'kp-001', tiers: [{ min: 1, price: 10 }] }, categories, existing).error,
@@ -73,10 +73,12 @@ test('rejects duplicate slugs and SKUs', () => {
 test('validates every batch row before accepting an import', () => {
   const rows = [
     { name: 'First Box', categoryId: 'cat-gifts', tiers: [{ min: 1, price: 10 }] },
-    { name: 'First Box', categoryId: 'cat-gifts', tiers: [{ min: 1, price: 9 }] },
+    { name: 'First Box', categoryId: 'cat-gifts', tiers: [{ min: 1, price: '' }] },
   ];
   const result = buildProductBatch(rows, categories, []);
 
   assert.equal(result.products, undefined);
-  assert.match(result.error, /Row 3: Another product already uses this URL slug/);
+  assert.match(result.error, /Row 3: Each price tier/);
+  const some = buildProductBatch(rows, categories, [], { partial: true });
+  assert.deepEqual([some.products.length, some.failed.map((f) => f.index)], [1, [1]]);
 });

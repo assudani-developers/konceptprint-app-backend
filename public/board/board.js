@@ -46,9 +46,12 @@ const products = () => sc.products || [];
 const lineOf = (pid) => (sc.shortlist || []).find((l) => l.productId === pid);
 // A product with sizes or colours has one line for each one picked. A line's key names both.
 const linesOf = (pid) => (sc.shortlist || []).filter((l) => l.productId === pid);
-const keyOf = (l) => (l.variantId ? l.productId + '~' + l.variantId : l.productId);
+const sizeOfLine = (l) => (l.variantId ? '' : (l.selections || {})[FK.KEY] || '');
+const keyOf = (l) => (l.variantId ? l.productId + '~' + l.variantId : sizeOfLine(l) ? l.productId + '~s:' + sizeOfLine(l) : l.productId);
 const byKey = (k) => (sc.shortlist || []).find((l) => keyOf(l) === k);
 const hasVariants = (p) => (p.variants || []).length > 0;
+// Options or a print size are filled in on the product itself, not with one tap.
+const needsDetail = (p) => hasVariants(p) || !!p.sizePrice;
 const pcsOf = (pid) => linesOf(pid).reduce((a, l) => a + (Number(l.qty) || 0), 0);
 const lineName = (l) => (l.productName || '');
 const nope = () => new Set(sc.notForUs || []);
@@ -101,7 +104,7 @@ function toggle(pid) {
   if (locked()) return;
   const p = products().find((x) => x.id === pid);
   const has = !!lineOf(pid);
-  if (!has && hasVariants(p)) { openProduct(pid); toast('Enter how many you need of each'); return; }
+  if (!has && needsDetail(p)) { openProduct(pid); toast(p.sizePrice ? 'Enter your print size' : 'Enter how many you need of each'); return; }
   const next = shortlistWith((list) => (has ? list.filter((l) => l.productId !== pid) : [...list, { productId: pid, qty: p.minQty || 1, selections: {}, brandingNote: '', mockupUrl: '', mockupStatus: 'pending' }]));
   const nf = (sc.notForUs || []).filter((x) => x !== pid);
   patch({ shortlist: next, notForUs: nf, seenIds: [pid] }, has ? 'Removed from shortlist' : 'Added to shortlist');
@@ -127,7 +130,7 @@ function setVariantQty(pid, vid, qty) {
     for (const [k, q] of Object.entries(wants)) {
       const [pp, v] = k.split('~');
       const at = list.findIndex((l) => keyOf(l) === k);
-      if (q > 0) list = list.filter((l) => l.productId !== pp || l.variantId);
+      if (q > 0) list = list.filter((l) => l.productId !== pp || l.variantId || sizeOfLine(l));
       const i = list.findIndex((l) => keyOf(l) === k);
       if (q <= 0) { if (at >= 0) list = list.filter((l) => keyOf(l) !== k); }
       else if (i >= 0) list[i].qty = q;
@@ -137,6 +140,39 @@ function setVariantQty(pid, vid, qty) {
       for (const [k, q] of Object.entries(wants)) if (variantWants[k] === q) delete variantWants[k];
     }
   }, 700);
+}
+function addSize(pid) {
+  const p = products().find((x) => x.id === pid);
+  if (!p || locked()) return;
+  const w = $('szW').value; const h = $('szH').value;
+  const why = FK.problem(p.sizePrice, w, h);
+  if (why) { $('szWarn').textContent = why; return; }
+  const size = FK.text(w, h);
+  const qty = Math.max(p.minQty || 1, Math.floor(Number($('szQ').value) || 1));
+  const key = pid + '~s:' + size;
+  const list = (sc.shortlist || []).map((l) => ({ ...l })).filter((l) => l.productId !== pid || l.variantId || sizeOfLine(l));
+  const old = list.find((l) => keyOf(l) === key);
+  if (old) old.qty = qty;
+  else list.push({ productId: pid, qty, selections: { [FK.KEY]: size }, brandingNote: '', mockupUrl: '', mockupStatus: 'pending' });
+  patch({ shortlist: list, notForUs: (sc.notForUs || []).filter((x) => x !== pid), seenIds: [pid] }, size + ' added');
+}
+// The price of the size being typed, before it is added.
+function sizeHint(pid) {
+  const p = products().find((x) => x.id === pid);
+  const w = $('szW').value; const h = $('szH').value;
+  const q = Math.max(p.minQty || 1, Math.floor(Number($('szQ').value) || 1));
+  const tiers = [...(p.tiers || [])].sort((a, b) => a.min - b.min);
+  const rate = p.customUnit != null ? Number(p.customUnit) : Number((tiers.filter((t) => t.min <= q).pop() || tiers[0] || {}).price) || 0;
+  const u = FK.unit(p.sizePrice, rate, w, h);
+  $('szWarn').textContent = w && h ? FK.problem(p.sizePrice, w, h) || money(u) + ' each · ' + money(u * q) + ' for ' + q : '';
+}
+function sizeBox(p) {
+  if (!p.sizePrice) return '';
+  const lines = linesOf(p.id).filter(sizeOfLine);
+  return '<div class="box"><small>Your print sizes</small>'
+    + (lines.length ? '<table class="slabs num">' + lines.map((l) => '<tr><td>' + esc(sizeOfLine(l)) + '<div class="muted" style="font-size:12.5px">' + money(l.unit) + ' each</div></td><td style="text-align:right">' + (locked() ? l.qty : l.qty + ' pcs <button class="ghost" onclick="removeLine(\'' + esc(keyOf(l)) + '\')">Remove</button>') + '</td></tr>').join('') + '</table>' : '')
+    + (locked() ? '' : '<div oninput="sizeHint(\'' + p.id + '\')">' + FK.fields('sz', '', '') + '<div style="display:flex;gap:8px;align-items:center"><input class="in" id="szQ" type="number" min="1" inputmode="numeric" aria-label="Pieces" style="width:92px" value="' + (p.minQty || 1) + '"><button class="b pri grow" onclick="addSize(\'' + p.id + '\')">Add this size</button></div><div class="fk-warn" id="szWarn"></div></div>')
+    + '</div>';
 }
 function setQty(key, qty) {
   const l = byKey(key); if (!l || locked()) return;
@@ -286,8 +322,8 @@ function actions(p, inDetail) {
   if (approved()) return l ? '<div class="inorder">' + I.check.replace('<svg', '<svg width="15" height="15"') + ' In your order · ' + pcsOf(p.id) + ' ' + esc(l.unitLabel || 'pcs') + '</div>' : '';
   if (quoteOpen()) return l ? '<div class="inorder">' + I.lock.replace('<svg', '<svg width="14" height="14"') + ' In your quote · ' + pcsOf(p.id) + ' ' + esc(l.unitLabel || 'pcs') + '</div>' : '';
   if (nope().has(p.id)) return '<div class="undo">Marked not for us · <button onclick="event.stopPropagation();notForUs(\'' + p.id + '\',false)">Undo</button></div>';
-  if (l && (l.variantId || hasVariants(p))) {
-    const n = linesOf(p.id).filter((x) => x.variantId).length;
+  if (l && (l.variantId || needsDetail(p))) {
+    const n = linesOf(p.id).filter((x) => x.variantId || sizeOfLine(x)).length;
     return (inDetail ? '<div class="inorder" style="flex:1">' : '<button class="b grow" onclick="openProduct(\'' + p.id + '\')">') + (n ? n + (n === 1 ? ' option · ' : ' options · ') : '') + pcsOf(p.id) + ' ' + esc(p.unitLabel || 'pcs') + (inDetail ? '</div>' : '</button>')
       + '<button class="b ic pri" title="Remove from shortlist" aria-label="Remove from shortlist" onclick="toggle(\'' + p.id + '\')">' + I.heartF + '</button>';
   }
@@ -295,7 +331,7 @@ function actions(p, inDetail) {
     return '<div class="step"><button aria-label="Decrease quantity" onclick="bump(\'' + p.id + '\',-1)">−</button><input type="number" inputmode="numeric" data-qty="' + p.id + '" value="' + l.qty + '" min="' + (l.minQty || 1) + '" onchange="setQty(\'' + p.id + '\',this.value)"><button aria-label="Increase quantity" onclick="bump(\'' + p.id + '\',1)">+</button></div>'
       + '<button class="b ic pri" title="Remove from shortlist" aria-label="Remove from shortlist" onclick="toggle(\'' + p.id + '\')">' + I.heartF + '</button>';
   }
-  if (inDetail && hasVariants(p)) return '<div class="note" style="flex:1">Enter how many you need of each option above.</div>';
+  if (inDetail && needsDetail(p)) return '<div class="note" style="flex:1">' + (p.sizePrice ? 'Add your print size above.' : 'Enter how many you need of each option above.') + '</div>';
   return '<button class="b grow pri" onclick="toggle(\'' + p.id + '\')">' + I.heart + ' Shortlist</button><button class="b ic" title="Not for us" aria-label="Not for us" onclick="notForUs(\'' + p.id + '\',true)">' + I.down + '</button>' + (inDetail ? '' : '');
 }
 function card(p) {
@@ -307,10 +343,10 @@ function card(p) {
     + '<button class="ph" onclick="openProduct(\'' + p.id + '\')" aria-label="View ' + esc(p.name) + '">' + (photo ? '<img loading="lazy" src="' + esc(img(photo)) + '" alt="">' : '<span class="none">' + I.box + '</span>')
     + (l ? '<span class="tag">' + I.check.replace('<svg', '<svg width="12" height="12"') + ' Shortlisted</span>' : '')
     + (nImg > 1 ? '<span class="tag lt br">' + nImg + ' photos</span>' : '')
-    + (p.videoUrl ? '<span class="tag lt br rt">' + I.play.replace('<svg', '<svg width="11" height="11"') + ' Video</span>' : '') + '</button>'
+    + ((p.videos || []).length || p.videoUrl ? '<span class="tag lt br rt">' + I.play.replace('<svg', '<svg width="11" height="11"') + ' Video</span>' : '') + '</button>'
     + '<div class="cb">' + (p.category ? '<div class="cat">' + esc(p.category.name) + '</div>' : '')
     + '<button class="nm" onclick="openProduct(\'' + p.id + '\')">' + esc(p.name) + '</button>'
-    + '<div class="pr num"><b>' + money(pi.unit) + '</b>' + (pi.was ? '<s>' + money(pi.was) + '</s>' : '') + (pi.label ? '<span class="lab">' + pi.label + '</span>' : '') + '</div>'
+    + '<div class="pr num"><b>' + money(pi.unit) + '</b>' + (p.sizePrice ? '<span class="muted" style="font-size:12.5px">/ ' + esc(p.rateLabel) + '</span>' : '') + (pi.was ? '<s>' + money(pi.was) + '</s>' : '') + (pi.label ? '<span class="lab">' + pi.label + '</span>' : '') + '</div>'
     + '<div class="moq">MOQ ' + (p.minQty || 1) + (sizeLabel(p) ? ' · Size ' + esc(sizeLabel(p)) : '') + (pi.from && pi.from < pi.unit ? ' · from ' + money(pi.from) + ' in bulk' : '') + '</div>'
     + (p.readyNote ? '<div class="moq">' + esc(p.readyNote) + '</div>' : '')
     + '<div class="acts">' + actions(p) + '</div></div></article>';
@@ -345,7 +381,7 @@ function openProduct(pid) { ui.open = pid; ui.img = 0; markSeen(pid); renderProd
 function closeProduct() { ui.open = null; $('productBack').classList.remove('open'); history.replaceState(null, '', location.pathname + location.search); }
 function variantTable(p) {
   if (!hasVariants(p)) return '';
-  const plain = linesOf(p.id).find((l) => !l.variantId);
+  const plain = linesOf(p.id).find((l) => !l.variantId && !sizeOfLine(l));
   const total = pcsOf(p.id);
   return '<div class="box"><small>Options</small><table class="slabs num">' + p.variants.map((v) => {
     const l = byKey(p.id + '~' + v.id);
@@ -367,13 +403,15 @@ function renderProduct() {
   const opts = (p.options || []).filter((o) => (o.values || []).length > 1);
   $('productBody').innerHTML = '<div class="pd"><div class="gal"><div class="main">' + (main ? '<img src="' + esc(img(main)) + '" alt=""><a class="ghost" style="position:absolute;right:10px;bottom:10px;text-decoration:none;background:#fff" download target="_blank" rel="noopener" href="' + esc(img(main)) + '">Save photo</a>' : '<span class="none" style="position:static;color:#b9b4ab">' + I.box.replace('<svg', '<svg width="60" height="60"') + '</span>') + '</div>'
     + (pics.length > 1 ? '<div class="thumbs">' + pics.map((u, i) => '<button class="' + (i === ui.img ? 'on' : '') + '" onclick="ui.img=' + i + ';renderProduct()"><img src="' + esc(img(u)) + '" alt=""></button>').join('') + '</div>' : '')
+    + (p.videos || []).map((v) => '<div style="margin:0 10px 12px;aspect-ratio:16/10;border-radius:12px;overflow:hidden">' + FK.video(v, img) + '</div>').join('')
     + (p.videoUrl ? '<div style="padding:0 10px 12px"><a class="b" style="text-decoration:none" href="' + esc(p.videoUrl) + '" target="_blank" rel="noopener">' + I.play + ' Play video</a></div>' : '') + '</div>'
     + '<div class="pi">' + (p.category ? '<div class="cat">' + esc(p.category.name) + '</div>' : '') + '<h2>' + esc(p.name) + '</h2>' + (p.sku ? '<div class="muted" style="font-size:13px;margin-top:-6px">Model ' + esc(p.model || p.sku) + '</div>' : '')
-    + '<div><div class="big num"><b>' + money(pi.unit) + '</b>' + (pi.was ? '<s>' + money(pi.was) + '</s>' : '') + '<span class="muted" style="font-size:13px">per ' + esc((p.unitLabel || 'piece').replace(/s$/, '')) + ', excl. ' + esc(taxName) + '</span></div>' + (p.customUnit != null ? '<span class="lab">Special price for you</span>' : '') + '</div>'
-    + (p.customUnit == null && tiers.length > 1 ? '<div class="box"><small>Bulk prices</small><table class="slabs num">' + tiers.map((t) => '<tr><td>' + t.min.toLocaleString('en-IN') + '+ ' + esc(p.unitLabel || 'pcs') + '</td><td>' + money(t.price) + '</td></tr>').join('') + '</table></div>' : '')
+    + '<div><div class="big num"><b>' + money(pi.unit) + '</b>' + (pi.was ? '<s>' + money(pi.was) + '</s>' : '') + '<span class="muted" style="font-size:13px">per ' + esc(p.sizePrice ? p.rateLabel : (p.unitLabel || 'piece').replace(/s$/, '')) + ', excl. ' + esc(taxName) + '</span></div>' + (p.customUnit != null ? '<span class="lab">Special price for you</span>' : '') + '</div>'
+    + (p.customUnit == null && tiers.length > 1 ? '<div class="box"><small>Bulk prices' + (p.sizePrice ? ' per ' + esc(p.rateLabel) : '') + '</small><table class="slabs num">' + tiers.map((t) => '<tr><td>' + t.min.toLocaleString('en-IN') + '+ ' + esc(p.unitLabel || 'pcs') + '</td><td>' + money(t.price) + '</td></tr>').join('') + '</table></div>' : '')
     + '<div class="box" style="max-width:220px"><small>Minimum order</small>' + (p.minQty || 1) + ' ' + esc((p.minQty || 1) === 1 ? (p.unitLabel || 'pcs').replace(/s$/, '') : (p.unitLabel || 'pcs')) + '</div>'
     + (function(){const sp=[['Size',sizeLabel(p)],['Material',p.material],['Weight',p.weight],['Packaging',p.packaging],['Pieces per carton',p.piecesPerCarton?String(p.piecesPerCarton):'']].filter(x=>x[1]);return sp.length?'<div class="box"><small>Specifications</small><table class="slabs">'+sp.map(x=>'<tr><td class="muted">'+esc(x[0])+'</td><td style="text-align:right;font-weight:600">'+esc(x[1])+'</td></tr>').join('')+'</table></div>':'';})()
     + variantTable(p)
+    + sizeBox(p)
     + (opts.length && l && !locked() ? opts.map((o) => '<div><div class="cat" style="margin-bottom:6px">' + esc(o.name) + '</div><div class="vchips">' + o.values.map((v) => '<button class="' + (((l.selections || {})[o.name] || o.values[0].label) === v.label ? 'on' : '') + '" onclick="setVariant(\'' + p.id + '\',' + esc(JSON.stringify(o.name)) + ',' + esc(JSON.stringify(v.label)) + ')">' + esc(v.label) + (Number(v.add) ? ' <span class="muted">+' + money(v.add) + '</span>' : '') + '</button>').join('') + '</div></div>').join('')
       : opts.length ? opts.map((o) => '<div><div class="cat" style="margin-bottom:6px">' + esc(o.name) + '</div><div class="muted" style="font-size:13.5px">' + o.values.map((v) => esc(v.label)).join(' · ') + '</div></div>').join('') : '')
     + (p.short || p.description ? '<div class="desc">' + esc(p.description || p.short) + '</div>' : '')

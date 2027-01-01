@@ -7,9 +7,14 @@ Works on any kind of catalogue PDF:
     prices printed as light text on a dark pill ("₹180"), and photos are found on the page
   * one photo showing several products numbered 1..N with a price under each -> the photo
     is cut into N parts, one per product, following where each price sits
+  * price lists in columns (Code | Item | MOQ | Rate), with or without a rupee sign
+  * photos with names and no price, or photos with nothing written at all: every photo still
+    becomes a draft, and "needs" says what a person has to fill in
 
 Usage: catalogue_extract.py <file> <out_dir> [max_pages]
-Prints JSON: {"pages", "method", "title", "items": [...], "text"}
+       catalogue_extract.py --page <file> <out_file.jpg> <page>              one page as a picture
+       catalogue_extract.py --crop <file> <out_dir> <page> <x0> <y0> <x1> <y1>   part of a page (0..1)
+Prints JSON: {"pages", "method", "title", "items": [...], "text", "emptyPages": [...]}
 Needs: PyMuPDF (fitz), Pillow, tesseract on PATH (for scanned pages).
 """
 import json
@@ -31,7 +36,13 @@ except Exception as e:  # pragma: no cover
 TESS = os.environ.get("TESSERACT_BIN") or shutil.which("tesseract") or next(
     (p for p in ("/opt/homebrew/bin/tesseract", "/usr/local/bin/tesseract", "/usr/bin/tesseract") if os.path.exists(p)), None)
 OCR_DPI = 200
-PRICE_RE = re.compile(r"(?:₹|\brs\.?|\binr\b|\bmrp\b|\bprice\b\s*[:\-]?)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)", re.I)
+PRICE_RE = re.compile(r"(?:₹|\brs\.?|\binr\b|\bm\.?r\.?p\b\.?|\b(?:price|rate|cost)\b)\s*[:\-=]?\s*(?:₹|rs\.?|inr)?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)", re.I)
+# The other way round: "345/-", "345 INR", "1,200 Rs"
+PRICE_AFTER_RE = re.compile(r"(?<![\w.,])([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(?:/-|/=|₹|(?:inr|rs|rupees?)\b)", re.I)
+SKU_RE = re.compile(r"\b(?:sku|model(?:\s*no)?|(?:item|product|art(?:icle)?|design)?\s*(?:code|no))\b\.?\s*[:#\-]?\s*([A-Z0-9][A-Z0-9/\-]*\d[A-Z0-9/\-]*)", re.I)
+MOQ_RE = re.compile(r"\b(?:moq|min(?:imum)?\.?\s*(?:order|qty|quantity)?(?:\s*(?:qty|quantity))?)\b\D{0,8}(\d{1,5})", re.I)
+# "Size: 10 inch", "Colour - Black": a detail of the product, not its name
+DETAIL_RE = re.compile(r"^\s*(?:size|colou?rs?|code|sku|model|moq|min\b|material|capacity|weight|pack(?:ing|aging)?|dimensions?|qty|hsn|gst|branding|note)\b", re.I)
 PAGE_NO_RE = re.compile(r"^\s*(?:page\s*)?\d{1,3}(?:\s*(?:/|of)\s*\d{1,3})?\s*$", re.I)
 TMP = tempfile.mkdtemp(prefix="kp-cat-")
 
@@ -223,7 +234,7 @@ def ocr_lines(page):
 def price_of(line):
     if "price" in line:
         return line["price"]
-    m = PRICE_RE.search(line["text"])
+    m = PRICE_RE.search(line["text"]) or PRICE_AFTER_RE.search(line["text"])
     if m:
         try:
             v = float(m.group(1).replace(",", ""))
@@ -391,12 +402,171 @@ def good_text(t):
     return len(letters) >= 4 and re.search(r"[aeiouAEIOU]", letters) is not None
 
 
+def gap(a, b):
+    """Distance between two boxes, 0 when they touch. Straight below or beside counts as nearer than diagonal."""
+    dx = max(0, a[0] - b[2], b[0] - a[2])
+    dy = max(0, a[1] - b[3], b[1] - a[3])
+    return (dx * dx + dy * dy) ** 0.5 + (60 if dx > 0 and dy > 0 else 0)
+
+
+def cell_items(lines, regions, skip):
+    """One product per photo: whatever is written nearest to a photo belongs to it, on any side of it.
+    The biggest writing is the name. Works with the price above, below, beside, or missing."""
+    if not regions:
+        return []
+    cells = [{"rect": r, "labels": [], "prices": []} for r in regions]
+    top = min(r[1] for r in regions)
+    late = []
+    # Lines written right under each other are one block and stay together, even when the last of
+    # them ("Code: 204") is closer to the next photo than to its own.
+    blocks = []
+    for ln in sorted(lines, key=lambda l: (l["bbox"][1], l["bbox"][0])):
+        if price_of(ln) is None and not is_label(ln, skip):
+            continue
+        b = ln["bbox"]
+        home = next((k for k in reversed(blocks) if -3 <= b[1] - k[-1]["bbox"][3] <= max(ln["size"], k[-1]["size"]) * 1.1
+                     and min(b[2], k[-1]["bbox"][2]) - max(b[0], k[-1]["bbox"][0]) > 0), None)
+        if home:
+            home.append(ln)
+        else:
+            blocks.append([ln])
+    placed = []
+    for block in blocks:
+        # Measured from the line that is closest to a photo.
+        near = min(cells, key=lambda c: min(gap(l["bbox"], c["rect"]) for l in block))
+        placed += [(ln, near, min(gap(l["bbox"], near["rect"]) for l in block)) for ln in block]
+    for ln, near, far in placed:
+        priced = price_of(ln) is not None
+        if far > 230:
+            continue
+        if priced:
+            near["prices"].append(ln)
+        elif ln["bbox"][3] <= top + 2:
+            late.append((near, ln))  # above every photo: a page heading, unless a photo has no other words
+        else:
+            near["labels"].append(ln)
+    if any(not c["labels"] for c in cells):
+        for c, ln in late:
+            if not c["labels"]:
+                c["labels"].append(ln)
+    items = []
+    for c in sorted(cells, key=lambda c: (round(c["rect"][1] / 40), c["rect"][0])):
+        names = sorted([l for l in c["labels"] if not DETAIL_RE.match(l["text"])], key=lambda l: (-round(l["size"]), l["bbox"][1]))
+        name, used = "", []
+        if names:
+            t0 = names[0]
+            name, used = t0["text"].strip(), [t0]
+            for ln in names[1:]:
+                if abs(ln["size"] - t0["size"]) <= 0.6 and 0 <= ln["bbox"][1] - t0["bbox"][3] <= t0["size"] * 0.7 and len(name) + len(ln["text"]) < 90:
+                    name, used = f"{name} {ln['text'].strip()}", used + [ln]
+                    break
+        rest = [l["text"].strip() for l in sorted(c["labels"], key=lambda l: l["bbox"][1]) if l not in used and len(l["text"]) <= 90]
+        # The selling rate wins over an MRP printed next to it.
+        ps = sorted(c["prices"], key=lambda l: (bool(re.search(r"m\.?r\.?p", l["text"], re.I)), l["bbox"][1]))
+        items.append({"name": name, "price": price_of(ps[0]) if ps else None, "rect": c["rect"], "highlights": rest[:8],
+                      "words": " \n ".join([*rest, *[p["text"] for p in ps]])})
+    return items
+
+
+HEAD = {
+    "price": re.compile(r"\b(?:rate|price|amount|cost|mrp|dp|selling)\b", re.I),
+    "moq": re.compile(r"\b(?:moq|min|minimum|qty|quantity)\b", re.I),
+    "sku": re.compile(r"\b(?:code|sku|model|art|article|item\s*no|design\s*no)\b", re.I),
+    "name": re.compile(r"\b(?:item|product|name|description|particulars?|details)\b", re.I),
+}
+NUM_CELL = re.compile(r"^(?:₹|rs\.?|inr)?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(?:/-|/=)?(?:\s*(?:/|per)?\s*(?:pcs?|pieces?|each|unit|nos?|set))?$", re.I)
+
+
+def table_items(lines, skip):
+    """Price lists in columns. Column headings are used when there are any; otherwise the last number
+    in a row is the price, the longest words are the name."""
+    rows = []
+    for ln in sorted(lines, key=lambda l: ((l["bbox"][1] + l["bbox"][3]) / 2, l["bbox"][0])):
+        cy = (ln["bbox"][1] + ln["bbox"][3]) / 2
+        if rows and abs(rows[-1]["cy"] - cy) <= max(3, ln["size"] * 0.45):
+            rows[-1]["cells"].append(ln)
+        else:
+            rows.append({"cy": cy, "cells": [ln]})
+    cols, items = {}, []
+    for row in rows:
+        cells = sorted(row["cells"], key=lambda l: l["bbox"][0])
+        kinds = {}
+        for c in cells:
+            for k in ("price", "moq", "sku", "name"):
+                if len(c["text"]) <= 30 and k not in kinds and not re.search(r"\d", c["text"]) and HEAD[k].search(c["text"]):
+                    kinds[k] = c
+                    break
+        if len(kinds) >= 2 and "price" in kinds:
+            cols = {k: (c["bbox"][0] + c["bbox"][2]) / 2 for k, c in kinds.items()}
+            starts = {k: c["bbox"][0] for k, c in kinds.items()}
+            continue
+        if len(cells) < 2:
+            continue
+        got = {}
+        if cols:
+            for c in cells:
+                k = min(cols, key=lambda k: min(abs(c["bbox"][0] - starts[k]), abs((c["bbox"][0] + c["bbox"][2]) / 2 - cols[k])))
+                got.setdefault(k, []).append(c["text"].strip())
+            m = NUM_CELL.match(" ".join(got.get("price", [])))
+            price = float(m.group(1).replace(",", "")) if m else None
+            name = " ".join(got.get("name", []))
+            sku = " ".join(got.get("sku", []))
+            q = re.search(r"\d{1,5}", " ".join(got.get("moq", [])))
+            moq = int(q.group(0)) if q else 0
+        else:
+            nums = [(i, NUM_CELL.match(c["text"].strip())) for i, c in enumerate(cells)]
+            nums = [(i, m) for i, m in nums if m]
+            words = [c["text"].strip() for c in cells if len(re.sub(r"[^A-Za-z]", "", c["text"])) >= 3]
+            if not nums or nums[-1][0] == 0 or not words:
+                continue
+            price = float(nums[-1][1].group(1).replace(",", ""))
+            name = max(words, key=len)
+            sku = next((c["text"].strip() for c in cells if c["text"].strip() != name and re.fullmatch(r"[A-Z]{1,5}[-/ ]?\d{1,6}[A-Z]?", c["text"].strip())), "")
+            whole = [int(float(m.group(1).replace(",", ""))) for i, m in nums[:-1] if i > 0 and "." not in m.group(1)]
+            moq = whole[-1] if whole else 0
+        if len(re.sub(r"[^A-Za-z]", "", name)) < 3 or norm(name) in skip:
+            continue
+        if price is None and not sku:
+            continue
+        items.append({"name": name, "price": price, "sku": sku[:40], "minQty": moq if 0 < moq <= 100000 else 0, "highlights": [], "images": []})
+    # One lucky row on a cover or a contact page is not a price list.
+    return items if cols or len(items) >= 3 else []
+
+
+def finish(items, page, pno, out_dir):
+    """Cut the photos of cell_items and drop the working fields."""
+    for k, it in enumerate(items):
+        rect = it.pop("rect", None)
+        it["images"] = [x for x in [save_region(page, rect, out_dir, f"p{pno}-{k}")] if x] if rect else it.get("images", [])
+        it["page"] = pno
+    return items
+
+
 def page_items(page, pno, out_dir, skip, scanned, pre):
     lines, img = pre
     pw, ph = page.rect.width, page.rect.height
     prices = [ln for ln in lines if price_of(ln) is not None]
     if not prices:
-        return [], lines
+        rows = table_items(lines, skip) if len(lines) >= 4 else []
+        if rows:
+            for it in rows:
+                it["page"] = pno
+            return rows, lines
+    if not prices or not scanned:
+        found = photo_regions_scanned(img, pw, ph, []) if scanned else photo_regions_text(page)
+        if found:
+            # Small logos and icons beside real product photos are not products.
+            big = sorted(area(r) for r in found)[-1]
+            found = [r for r in found if area(r) >= 0.2 * big]
+        inside = lambda ln: any(overlap(ln["bbox"], r) > 0.6 * area(ln["bbox"]) for r in found)
+        cells = cell_items([ln for ln in lines if not inside(ln) and (not scanned or price_of(ln) is not None or good_text(ln["text"]))], found, skip)
+        if not prices:
+            return finish(cells, page, pno, out_dir), lines
+        # Every price sits beside its own photo: the plainest layout there is, on whichever side it is written.
+        # A photo with a name and no price among them is kept too, for a person to price.
+        priced = sum(c["price"] is not None for c in cells)
+        if len(found) >= 2 and priced == len(prices) and priced >= 0.5 * len(cells) and sum(bool(c["name"]) for c in cells) >= 0.7 * len(cells):
+            return finish(cells, page, pno, out_dir), lines
     regions = photo_regions_scanned(img, pw, ph, []) if scanned else photo_regions_text(page)
     regions.sort(key=area, reverse=True)
     # A dark patch inside a photo is not a price pill.
@@ -465,6 +635,15 @@ def page_items(page, pno, out_dir, skip, scanned, pre):
                 free.sort(key=d)
                 r = free.pop(0) if free else None
                 it["images"] = [save_region(page, r, out_dir, f"p{pno}")] if r else []
+            # A photo left over beside priced ones is a product whose price could not be read, not nothing.
+            if n < len(regions) < 2 * n:
+                sizes = sorted(area(r) for r in regions[:n])
+                named = {tuple(c["rect"]): c for c in cell_items([ln for i, ln in enumerate(lines) if i not in used or price_of(ln) is not None], regions, skip)}
+                for r in list(free):
+                    if area(r) >= 0.5 * sizes[len(sizes) // 2]:
+                        c = named.get(tuple(r), {})
+                        items.append({"name": c.get("name", "") if c.get("price") is None else "", "price": None, "highlights": c.get("highlights", []) if c.get("price") is None else [],
+                                      "bbox": r, "images": [save_region(page, r, out_dir, f"p{pno}-x")]})
         elif regions:
             # One photo with several products: cut it where the prices sit.
             big = regions[0]
@@ -508,13 +687,17 @@ def main():
     try:
         doc = fitz.open(src)
     except Exception as e:
-        print(json.dumps({"error": f"Could not open the file: {e}"}))
+        print(json.dumps({"error": "This file is damaged and could not be opened. Please send the PDF again or try another copy."}))
+        return
+    if doc.needs_pass:
+        print(json.dumps({"error": "This PDF has a password. Open it, save a copy without the password, and add that copy."}))
         return
     pages = list(doc)[:max_pages]
-    scanned_flags = [len(p.get_text().strip()) < 20 for p in pages]
-    if any(scanned_flags) and not TESS:
-        print(json.dumps({"error": "This catalogue is scanned (photos of pages). Install tesseract on the server to read it."}))
+    if not pages:
+        print(json.dumps({"error": "This PDF has no pages."}))
         return
+    scanned_flags = [len(p.get_text().strip()) < 20 for p in pages]
+    # Without tesseract the words on scanned pages can't be read, but their photos still can.
 
     # Text that repeats on most pages is a running header/footer, never a product name.
     first_pass = []
@@ -556,6 +739,12 @@ def main():
         its, lines = page_items(p, pno, out_dir, skip, sc, pre[pno - 1])
         all_text.append("\n".join(l["text"] for l in pre[pno - 1][0]))
         items.extend(its)
+    # A cover picture on the first page is not a product when the pages after it have products.
+    first = [it for it in items if it["page"] == 1]
+    if len(first) == 1 and len(items) > 1 and first[0].get("price") is None and len(pages) > 1:
+        r = max((photo_regions_text(pages[0]) if not scanned_flags[0] else [[0, 0, pages[0].rect.width, pages[0].rect.height]]) or [[0, 0, 0, 0]], key=area)
+        if area(r) > 0.6 * pages[0].rect.width * pages[0].rect.height:
+            items.remove(first[0])
     title = ""
     header_counts = sorted(((c, t) for t, c in counts.items() if t in skip and len(t) > 6), reverse=True)
     for ls in (scanned_lines or text_pages):
@@ -575,12 +764,21 @@ def main():
     # A summary price-list page repeats products already found with their photo: keep one.
     seen, unique = {}, []
     for it in items:
+        words = it.pop("words", "") or " \n ".join(it.get("highlights") or [])
+        if not it.get("sku"):
+            m = SKU_RE.search(words)
+            it["sku"] = m.group(1)[:40] if m else ""
+        if not it.get("minQty"):
+            m = MOQ_RE.search(words)
+            it["minQty"] = int(m.group(1)) if m and 0 < int(m.group(1)) <= 100000 else 1
         k = re.sub(r"[^a-z0-9]", "", it["name"].lower())
         if k and k in seen:
             first = seen[k]
             if not first["images"] and it["images"]:
                 first["images"] = it["images"]
-            if first["price"] != it["price"]:
+            if first["price"] is None:
+                first["price"] = it["price"]
+            elif it["price"] is not None and first["price"] != it["price"]:
                 first.setdefault("otherPrices", []).append(it["price"])
             continue
         if k:
@@ -591,13 +789,39 @@ def main():
         "pages": len(pages),
         "method": "pdf-ocr" if all(scanned_flags) else ("pdf-mixed" if any(scanned_flags) else "pdf-text"),
         "title": title,
-        "items": items,
+        "items": items[:300],
+        "emptyPages": [n for n in range(1, len(pages) + 1) if not any(it["page"] == n for it in items)],
         "text": "\n\n".join(all_text)[:20000],
     }, ensure_ascii=False))
 
 
+def one_page(argv):
+    """--page and --crop: for marking a product by hand on a page that could not be read."""
+    crop = argv[1] == "--crop"
+    try:
+        doc = fitz.open(argv[2])
+        page = doc[int(argv[4]) - 1]
+    except Exception:
+        return {"error": "This page could not be opened."}
+    r = page.rect
+    if crop:
+        x0, y0, x1, y1 = (min(1.0, max(0.0, float(v))) for v in argv[5:9])
+        if x1 - x0 < 0.02 or y1 - y0 < 0.02:
+            return {"error": "Mark a bigger area around the product."}
+        os.makedirs(argv[3], exist_ok=True)
+        name = save_region(page, [r.x0 + x0 * r.width, r.y0 + y0 * r.height, r.x0 + x1 * r.width, r.y0 + y1 * r.height], argv[3], f"m{argv[4]}")
+        return {"image": name}
+    zoom = min(3.0, 1100 / max(1, r.width))
+    pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom))
+    Image.frombytes("RGB", (pix.width, pix.height), pix.samples).save(argv[3], "JPEG", quality=78)
+    return {"width": pix.width, "height": pix.height, "pages": len(doc)}
+
+
 if __name__ == "__main__":
     try:
-        main()
+        if len(sys.argv) > 4 and sys.argv[1] in ("--page", "--crop"):
+            print(json.dumps(one_page(sys.argv)))
+        else:
+            main()
     finally:
         shutil.rmtree(TMP, ignore_errors=True)
