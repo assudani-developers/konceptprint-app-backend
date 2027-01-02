@@ -107,9 +107,9 @@ test('Showkase parity', { skip: LOCAL || process.env.TEST_DATABASE_URL ? false :
   });
 
   await t.test('buyer types: own price and MOQ each, own customers, GST and non-GST counted apart', async () => {
-    const mug = await make({ name: 'Typed Mug', tiers: [{ min: 50, price: 100 }], priceLists: { wholesale: [{ min: 100, price: 70 }], corporate: [{ min: 25, price: 95 }] } });
+    const mug = await make({ name: 'Typed Mug', tiers: [{ min: 50, price: 100 }], priceLists: { wholesale: [{ min: 100, price: 70 }] } });
     const before = Object.fromEntries((await call('GET', `${W}/customers/segments`, null, owner)).body.segments.map((x) => [x.id, x]));
-    const want = { wholesale: [100, 70], corporate: [25, 95] };
+    const want = { wholesale: [100, 70] };
     for (const [i, list] of Object.keys(want).entries()) {
       const c = (await call('POST', `${W}/customers`, { name: `Type ${list}`, mobile: `900000010${i}`, priceList: list }, owner)).body;
       for (const billType of ['gst', 'non_gst']) {
@@ -122,18 +122,18 @@ test('Showkase parity', { skip: LOCAL || process.env.TEST_DATABASE_URL ? false :
       assert.equal(r.total, r.customers.length);
       assert.ok((await call('GET', `${W}/customers`, null, owner)).body.customers.some((x) => x.id === c.id), 'also in the common list');
     }
-    const inv = await call('POST', `${W}/payments`, { clientName: 'Type corporate', amount: 500, billingMode: 'non_gst', type: 'Without GST Bill' }, owner);
+    const inv = await call('POST', `${W}/payments`, { clientName: 'Type wholesale', amount: 500, billingMode: 'non_gst', type: 'Without GST Bill' }, owner);
     assert.ok(inv.status < 300, JSON.stringify(inv.body));
-    const seg = (await call('GET', `${W}/customers/segments?list=corporate`, null, owner)).body;
+    const seg = (await call('GET', `${W}/customers/segments?list=wholesale`, null, owner)).body;
     const now = Object.fromEntries(seg.segments.map((x) => [x.id, x]));
     for (const list of Object.keys(want)) {
       assert.equal(now[list].customers - before[list].customers, 1);
       assert.equal(now[list].gst.orders - before[list].gst.orders, 1);
       assert.equal(now[list].nonGst.orders - before[list].nonGst.orders, 1);
     }
-    assert.equal(now.corporate.nonGst.bills - before.corporate.nonGst.bills, 1);
-    assert.equal(now.corporate.gst.bills, before.corporate.gst.bills);
-    assert.ok(seg.bills.some((b) => b.clientName === 'Type corporate' && b.billingMode === 'non_gst'));
+    assert.equal(now.wholesale.nonGst.bills - before.wholesale.nonGst.bills, 1);
+    assert.equal(now.wholesale.gst.bills, before.wholesale.gst.bills);
+    assert.ok(seg.bills.some((b) => b.clientName === 'Type wholesale' && b.billingMode === 'non_gst'));
     // Made from a link sheet for a brand new client: the customer gets the type picked there.
     await call('POST', '/api/showcases', { clientName: 'Fresh Trader', phone: '9000000177', priceList: 'wholesale' }, owner);
     assert.equal((await call('GET', `${W}/customers?q=Fresh Trader`, null, owner)).body.customers[0].priceList, 'wholesale');
@@ -199,10 +199,10 @@ test('Showkase parity', { skip: LOCAL || process.env.TEST_DATABASE_URL ? false :
   });
 
   await t.test('own price lists: percentage and rounding, on a client board', async () => {
-    const s = (await call('PUT', `${W}/settings`, { customPriceLists: [{ label: 'Event', pct: 20, rounding: '9' }, { label: 'Reseller', id: 'reseller', pct: -15, rounding: 'none' }] }, owner)).body;
+    const s = (await call('PUT', `${W}/settings`, { customPriceLists: [{ label: 'Event', pct: 20, rounding: '9' }, { label: 'Reseller', id: 'reseller', pct: -15, rounding: 'none' }, { label: 'Corporate', id: 'corporate', pct: -10, rounding: 'none' }] }, owner)).body;
     const event = s.customPriceLists[0].id;
     const lists = (await call('GET', W, null, owner)).body.priceLists;
-    assert.deepEqual(lists.map((l) => l.id), ['corporate', 'wholesale', event], 'the retired reseller list is not offered again');
+    assert.deepEqual(lists.map((l) => l.id), ['wholesale', event], 'the retired reseller and corporate lists are not offered again');
     const sc = await board({ title: 'Event', priceList: event });
     await call('PATCH', `/api/showcases/${sc.slug}`, { shortlist: [{ productId: bottle.id, qty: 10 }] });
     assert.equal((await call('GET', `/api/showcases/${sc.slug}`)).body.shortlist[0].unit, 119);

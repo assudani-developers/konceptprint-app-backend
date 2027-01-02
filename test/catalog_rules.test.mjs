@@ -14,8 +14,8 @@ test('a product can be in several categories, main one first', () => {
   assert.deepEqual(normCatIds(['gifts', 'nope'], 'pens', cats), ['pens', 'gifts']);
 });
 
-test('price lists: wholesale / corporate slabs replace the normal ones', () => {
-  const lists = cleanPriceLists({ wholesale: [{ min: 100, price: 40 }, { min: 50, price: 45 }], corporate: [], other: [{ min: 1, price: 1 }] });
+test('price lists: Customer (wholesale) slabs replace the normal ones; retired lists ignored', () => {
+  const lists = cleanPriceLists({ wholesale: [{ min: 100, price: 40 }, { min: 50, price: 45 }], corporate: [{ min: 10, price: 80 }], other: [{ min: 1, price: 1 }] });
   assert.deepEqual(lists, { wholesale: [{ min: 50, price: 45 }, { min: 100, price: 40 }] });
   const mug = { tiers: [{ min: 1, price: 99 }], priceLists: lists };
   assert.equal(withPriceList(mug, 'wholesale').tiers[0].price, 45);

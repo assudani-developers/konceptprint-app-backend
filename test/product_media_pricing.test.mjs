@@ -225,7 +225,7 @@ test('products through the API: videos, DTF, adding and the retired price list',
     assert.deepEqual(ws.limits.video.maxCount, PRODUCT_VIDEO.maxCount);
     const make = async () => (await call('POST', '/api/showcases', { clientName: 'Old Trade Client', customerId: oldC.id, productIds: [oldP.id], shortlist: [{ productId: oldP.id, qty: 1 }] }, owner)).body;
     assert.equal((await make()).shortlist[0].unit, 70);
-    await call('PATCH', `${W}/products/${oldP.id}`, { name: 'Old Trade Mug', priceLists: { corporate: [{ min: 1, price: 90 }] } }, owner);
+    await call('PATCH', `${W}/products/${oldP.id}`, { name: 'Old Trade Mug', priceLists: { wholesale: [{ min: 1, price: 90 }] } }, owner);
     await call('PUT', `${W}/settings`, { customPriceLists: [] }, owner);
     await call('PATCH', `${W}/customers/${oldC.id}`, { name: 'Old Trade Client', priceList: 'reseller' }, owner);
     assert.equal((await make()).shortlist[0].unit, 70, 'editing the product or the client does not lose it');

@@ -34,7 +34,7 @@ import { startJob, jobFor, waitingIn } from '../lib/jobs.js';
 import { noteLinkToken } from '../lib/notePages.js';
 import { cleanRule, dealsFor, discountRules, withDeals } from '../lib/deals.js';
 import { vendorsOf, vendorsOut, vendorPatch, vendorLine, linkVendor, unlinkVendor, supplierByName } from '../lib/vendors.js';
-import { withPriceList, catIdsOf, inCategory, categoryTree, underCategory, cleanParent, normCatIds, cleanPriceLists, isUnlimited, allPriceLists, cleanCustomLists, keepRetiredList, priceListFor, RETIRED_LIST } from '../lib/productCats.js';
+import { withPriceList, catIdsOf, inCategory, categoryTree, underCategory, cleanParent, normCatIds, cleanPriceLists, isUnlimited, allPriceLists, cleanCustomLists, keepRetiredList, priceListFor, isRetiredList } from '../lib/productCats.js';
 import { publicShowcase } from '../lib/showcaseAccess.js';
 import { stockOn, moveVariants, takeForDispatch, putBack, sentPerLine } from '../lib/stock.js';
 import { variantById, variantUnit } from '../lib/variants.js';
@@ -424,7 +424,7 @@ export function workspaceProduct(p, managers) {
     categoryIds: catIdsOf(p),
     unlimitedStock: isUnlimited(p),
     kind: p.kind === 'raw' ? 'raw' : 'product',
-    priceLists: Object.fromEntries(Object.entries(p.priceLists || {}).filter(([k]) => k !== RETIRED_LIST)),
+    priceLists: Object.fromEntries(Object.entries(p.priceLists || {}).filter(([k]) => !isRetiredList(k))),
     videos: p.videos || [],
     ...(sizePriceOf(p) ? { rateLabel: rateLabel(p) } : {}),
     publicCatalogue: p.publicCatalogue !== false,
@@ -501,7 +501,7 @@ function settingsPayload(s) {
     samplePickupDays: s.samplePickupDays ?? 15,
     sampleOverdueDays: s.sampleOverdueDays ?? 3,
     sampleLimit: Math.max(0, Math.floor(num(s.sampleLimit, 0))),
-    customPriceLists: (Array.isArray(s.customPriceLists) ? s.customPriceLists : []).filter((l) => l.id !== RETIRED_LIST),
+    customPriceLists: (Array.isArray(s.customPriceLists) ? s.customPriceLists : []).filter((l) => !isRetiredList(l.id)),
     dailySummary: !!s.dailySummary,
     dailySummaryTo: s.dailySummaryTo || '',
     combineVariantsForSlabs: s.combineVariantsForSlabs !== false,
