@@ -381,12 +381,12 @@ export function productExtras(b = {}, { canSeeCosts: managers = true, cur } = {}
       id: str(v?.id, 60) || code('VAR'),
       name: str(v?.name, 80),
       sku: str(v?.sku, 60),
-      price: v?.price === '' || v?.price == null ? null : Math.max(0, num(v.price, 0)),
-      stock: v?.stock === '' || v?.stock == null ? 0 : Math.max(0, Math.floor(num(v.stock, 0))),
+      price: Number.isFinite(typed(v?.price)) ? Math.max(0, typed(v.price)) : null,
+      stock: Math.max(0, Math.floor(typed(v?.stock) || 0)),
       image: str(v?.image, 500),
     })).filter((v) => v.name);
   }
-  if (b.mrp != null) out.mrp = b.mrp === '' ? null : Math.max(0, num(b.mrp, 0));
+  if (b.mrp != null) out.mrp = Number.isFinite(typed(b.mrp)) ? Math.max(0, typed(b.mrp)) : null;
   if (b.gstRate != null) out.gstRate = b.gstRate === '' ? null : Math.max(0, Math.min(40, num(b.gstRate, 0)));
   for (const k of ['piecesPerCarton', 'samplePieces', 'openingStock']) if (b[k] != null) out[k] = Math.max(0, Math.floor(num(b[k], 0)));
   for (const k of ['publicCatalogue', 'packagingDone', 'clientMockups']) if (b[k] != null) out[k] = !!b[k];
@@ -1955,6 +1955,7 @@ r.post('/products/ocr-parse', (req, res, next) => {
         pages: result.pages || 0,
         emptyPages: result.emptyPages || [],
         title: result.title || '',
+        warning: result.warning || '',
         suggestedCategory: result.suggestedCategory || '',
         suggestedCategoryId: result.suggestedCategoryId || '',
       };

@@ -271,12 +271,29 @@ def photo_regions_scanned(img, page_w, page_h, avoid):
     return out
 
 
-def photo_regions_text(page):
+# Pictures that are page furniture (background, logo, flag): the same file on many pages.
+FURNITURE = set()
+
+
+def find_furniture(pages):
+    seen = {}
+    for p in pages:
+        pa = p.rect.width * p.rect.height
+        for i in p.get_image_info(hashes=True):
+            share = area(list(fitz.Rect(i["bbox"]) & p.rect)) / pa
+            if share > 0.8 or share < 0.015:
+                seen[i["digest"]] = seen.get(i["digest"], set()) | {p.number}
+    FURNITURE.update(d for d, on in seen.items() if len(on) >= max(5, 0.3 * len(pages)))
+
+
+def photo_regions_text(page, min_share=0.02):
     pa = page.rect.width * page.rect.height
     out = []
-    for info in page.get_image_info():
+    for info in page.get_image_info(hashes=True):
+        if info["digest"] in FURNITURE:
+            continue
         r = fitz.Rect(info["bbox"]) & page.rect
-        if r.is_empty or r.width * r.height < 0.02 * pa:
+        if r.is_empty or r.width * r.height < min_share * pa:
             continue
         out.append([r.x0, r.y0, r.x1, r.y1])
     # drop images fully inside a bigger one
@@ -542,9 +559,212 @@ def finish(items, page, pno, out_dir):
     return items
 
 
+# ---------------- grids: photo, name or code under it, price under that ----------------
+CODE_RE = re.compile(r"^[A-Za-z]{1,5}[-/ ]?\d{1,5}[A-Za-z]?$")
+SOON_RE = re.compile(r"coming\s*soon|new\s*product|out\s*of\s*stock", re.I)
+EXTRA_VIEW_RE = re.compile(r"^(?:inside|back|front|side|open|close[- ]?up|other\s*view)(?:\s*view|\s*side)?$", re.I)
+CONTENTS_RE = re.compile(r"^\s*(?:category\s*list|table\s*of\s*contents|contents|index)\s*:?\s*$", re.I)
+KEEP_CAPS = {"LED", "KK", "WSK", "UV", "USB", "MOQ", "ID", "PVC", "ABS", "SS", "TV", "DTF"}
+
+
+def nice(t):
+    """SHOUTED NAMES read better in title case; codes and sizes stay as printed."""
+    if t != t.upper():
+        return t
+    return " ".join(w if w in KEEP_CAPS or re.search(r"\d", w) else "-".join(x[:1] + x[1:].lower() for x in w.split("-")) for w in t.split())
+
+
+def merge_regions(rects):
+    """One card is sometimes drawn with two overlapping pictures."""
+    out = [list(r) for r in rects]
+    again = True
+    while again:
+        again = False
+        for i in range(len(out)):
+            for j in range(i + 1, len(out)):
+                if overlap(out[i], out[j]) > 0.25 * min(area(out[i]), area(out[j])):
+                    a, b = out[i], out.pop(j)
+                    out[i] = [min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])]
+                    again = True
+                    break
+            if again:
+                break
+    return out
+
+
+def cx(b):
+    return (b[0] + b[2]) / 2
+
+
+def page_title(lines, regions, skip):
+    """The heading above the photos, e.g. "VEGAN PASSPORT COVERS"."""
+    top = min((r[1] for r in regions), default=1e9)
+    sizes = sorted(l["size"] for l in lines)
+    mid = sizes[len(sizes) // 2] if sizes else 0
+    heads = [l for l in lines if l["bbox"][3] <= top + 4 and price_of(l) is None and is_label(l, skip) and l["size"] >= 1.15 * mid]
+    return max(heads, key=lambda l: l["size"]) if heads else None
+
+
+ON_DEMAND_RE = re.compile(r"^(?:price\s*)?(?:on\s*(?:demand|request)|call\s*for\s*price|dm\s*for\s*price|ask\s*for\s*price)$", re.I)
+# "1 - 45, 2 - 70, 9 - X" or "15 TO 20 - 60": numbered pieces in one photo, each with its own price.
+NUMBERED_RE = re.compile(r"(\d{1,3})(?:\s*to\s*(\d{1,3}))?\s*[-–:=]\s*(\d{1,6}(?:\.\d{1,2})?(?![\d.])|x\b)", re.I)
+
+
+def numbered_items(page, pno, out_dir, skip, lines, regions):
+    rows = []
+    for l in lines:
+        t = l["text"].strip()
+        found = list(NUMBERED_RE.finditer(t))
+        if found and not re.sub(r"[\s,;&/.|]+", "", NUMBERED_RE.sub("", t)):
+            rows.append((l, found))
+    if sum(len(f) for _, f in rows) < 2 and not any(m.group(2) for _, f in rows for m in f):
+        return []
+    head = page_title(lines, regions, skip)
+    title = nice(head["text"].strip()) if head else "Item"
+    photos, items = {}, []
+    for l, found in rows:
+        over = [r for r in regions if r[0] - 20 <= cx(l["bbox"]) <= r[2] + 20 and r[1] < l["bbox"][1]]
+        rect = max(over, key=lambda r: r[3], default=None)
+        key = tuple(rect) if rect else None
+        if key and key not in photos:
+            photos[key] = save_region(page, rect, out_dir, f"p{pno}-{len(photos)}")
+        for m in found:
+            if m.group(3).lower() == "x":
+                continue
+            first, last = int(m.group(1)), int(m.group(2) or m.group(1))
+            for n in range(first, min(last, first + 60) + 1):
+                items.append({"name": f"{title} - No. {n}", "sku": "", "price": float(m.group(3)), "highlights": [l["text"].strip()],
+                              "images": [photos[key]] if photos.get(key) else [], "fromGroupPhoto": True, "page": pno, "category": title, "n": n})
+    items.sort(key=lambda it: it.pop("n"))
+    return items
+
+
+def code_grid(page, pno, out_dir, skip, lines):
+    """Many small items, each with only a code under it, and one price for the page (charms, beads)."""
+    codes = [l for l in lines if CODE_RE.match(l["text"].strip())]
+    prices = [l for l in lines if price_of(l) is not None]
+    if len(codes) < 8 or len(prices) > 3:
+        return []
+    head = page_title([l for l in lines if l not in codes], [l["bbox"] for l in codes], skip)
+    title = nice(head["text"].strip()) if head else "Item"
+    xs = sorted(cx(l["bbox"]) for l in codes)
+    steps = sorted(b - a for a, b in zip(xs, xs[1:]) if b - a > 8)
+    wide = steps[len(steps) // 2] if steps else 60
+    best = max((price_of(p) for p in prices), default=None)
+    items = []
+    for l in sorted(codes, key=lambda l: (round(l["bbox"][1] / 10), l["bbox"][0])):
+        x, y = cx(l["bbox"]), l["bbox"][1]
+        above = [o["bbox"][3] for o in codes if abs(cx(o["bbox"]) - x) < wide / 2 and o["bbox"][3] < y - 8]
+        start = max(above) + 2 if above else max(y - wide, head["bbox"][3] + 2 if head else 0)
+        photo = save_region(page, [x - wide * 0.47, max(start, y - wide * 1.25), x + wide * 0.47, y - 1], out_dir, f"p{pno}-{len(items)}")
+        code = l["text"].strip()
+        items.append({"name": f"{title} - {code}", "sku": code, "price": best, "images": [photo] if photo else [], "page": pno,
+                      "highlights": [p["text"].strip() for p in prices], "category": title,
+                      "otherPrices": sorted({price_of(p) for p in prices if price_of(p) != best}), "minQty": 1})
+    return items
+
+
+def grid_items(page, pno, out_dir, skip, lines, regions):
+    regions = merge_regions(regions)
+    prices = sorted([l for l in lines if price_of(l) is not None or ON_DEMAND_RE.match(l["text"].strip())], key=lambda l: (l["bbox"][1], l["bbox"][0]))
+    if len(prices) < 2 or len(regions) < 2:
+        return []
+    inside = lambda b: any(overlap(b, r) > 0.6 * area(b) for r in regions)
+    head = page_title(lines, regions, skip)
+    title = nice(head["text"].strip()) if head else ""
+    labels = [l for l in lines if price_of(l) is None and not ON_DEMAND_RE.match(l["text"].strip()) and l is not head and norm(l["text"]) not in skip and not inside(l["bbox"])]
+    used = set()
+
+    def stacked(anchor):
+        """Lines written one above the other, going up from a price or from a photo's caption."""
+        block, top = [], anchor["bbox"][1]
+        width = max((r[2] - r[0] for r in regions), default=120)
+        for l in sorted(labels, key=lambda l: -l["bbox"][3]):
+            if id(l) in used or abs(cx(l["bbox"]) - cx(anchor["bbox"])) > max(30, 0.45 * width):
+                continue
+            if l["bbox"][3] > top + l["size"] * 0.45 or top - l["bbox"][3] > max(14, l["size"] * 1.4):
+                continue
+            if any(o is not anchor and abs(cx(o["bbox"]) - cx(anchor["bbox"])) < 40 and l["bbox"][3] - 4 <= o["bbox"][1] < top - 4 for o in prices):
+                break
+            block.insert(0, l)
+            top = l["bbox"][1]
+        return block, top
+
+    free = list(regions)
+
+    def photo_over(x, top):
+        near = [r for r in free if r[0] - 8 <= x <= r[2] + 8 and r[3] <= top + 12 and top - r[3] < 0.1 * page.rect.height]
+        if not near:
+            return None
+        r = max(near, key=lambda r: r[3])
+        free.remove(r)
+        return r
+
+    found, extra = [], []
+    for p in prices:
+        block, top = stacked(p)
+        rect = photo_over(cx(p["bbox"]), top) if block else None
+        if rect is None:
+            extra.append(p)
+            continue
+        used.update(id(l) for l in block)
+        found.append((rect, block, p))
+    if len(found) < max(2, 0.6 * (len(prices) - len([e for e in extra if any(abs(cx(e["bbox"]) - cx(f[2]["bbox"])) < 60 and 0 <= e["bbox"][1] - f[2]["bbox"][1] < 40 for f in found)]))):
+        return []
+    # Something written right under a price (a code, an MOQ) belongs to that card. These rules only read
+    # upwards from the price, so leave such a layout to the general rules, which read all sides.
+    for l in labels:
+        if id(l) not in used and any(abs(cx(l["bbox"]) - cx(p["bbox"])) < 60 and -3 <= l["bbox"][1] - p["bbox"][3] < 24 for _, _, p in found):
+            return []
+    views, unpriced = [], []
+    for rect in list(free):
+        caption = [l for l in labels if id(l) not in used and abs(cx(l["bbox"]) - cx(rect)) < (rect[2] - rect[0]) * 0.6 and -12 <= l["bbox"][1] - rect[3] < 60]
+        text = " ".join(l["text"].strip() for l in sorted(caption, key=lambda l: l["bbox"][1]))
+        if not text or SOON_RE.search(text):
+            continue
+        if EXTRA_VIEW_RE.match(text):
+            views.append(rect)
+        else:
+            unpriced.append((rect, sorted(caption, key=lambda l: l["bbox"][1]), None))
+    shared = [x for x in (save_region(page, r, out_dir, f"p{pno}-view{k}") for k, r in enumerate(views[:3])) if x]
+    items = []
+    for k, (rect, block, p) in enumerate(found + unpriced):
+        names = [l["text"].strip() for l in block if not DETAIL_RE.match(l["text"])]
+        details = [l["text"].strip() for l in block if DETAIL_RE.match(l["text"])]
+        name = " ".join(names)
+        if SOON_RE.search(name):
+            continue
+        sku = ""
+        if CODE_RE.match(name) or (len(name) <= 4 and re.search(r"[a-z][A-Z]", name)):
+            sku, name = name, f"{title} - {name}" if title else name
+        else:
+            name = nice(name)
+        others, notes = [], []
+        if p is not None and price_of(p) is None:
+            notes = ["Price on demand"]
+        elif p is not None:
+            for e in extra:
+                if abs(cx(e["bbox"]) - cx(p["bbox"])) < 60 and 0 <= e["bbox"][1] - p["bbox"][1] < 40:
+                    others.append(price_of(e))
+                    notes += [p["text"].strip(), e["text"].strip()]
+        photo = save_region(page, rect, out_dir, f"p{pno}-{k}")
+        items.append({"name": name, "sku": sku, "price": price_of(p) if p is not None else None, "otherPrices": others,
+                      "highlights": details + notes, "words": " \n ".join(details), "page": pno, "category": title,
+                      "images": ([photo] if photo else []) + shared})
+    return items
+
+
 def page_items(page, pno, out_dir, skip, scanned, pre):
     lines, img = pre
     pw, ph = page.rect.width, page.rect.height
+    if any(CONTENTS_RE.match(ln["text"]) for ln in lines):
+        return [], lines
+    if not scanned:
+        found = code_grid(page, pno, out_dir, skip, lines) or numbered_items(page, pno, out_dir, skip, lines, photo_regions_text(page, 0.008)) or grid_items(page, pno, out_dir, skip, lines, photo_regions_text(page, 0.008))
+    else:
+        found = []  # read word positions are too rough for the grid rules; the general ones below do better
+    if found:
+        return found, lines
     prices = [ln for ln in lines if price_of(ln) is not None]
     if not prices:
         rows = table_items(lines, skip) if len(lines) >= 4 else []
@@ -734,10 +954,21 @@ def main():
                 t = norm(l["text"])
                 if l["bbox"][1] < 60 and any(difflib.SequenceMatcher(None, t, h).ratio() > 0.75 for h in heads):
                     skip.add(t)
-    items, all_text = [], []
+    find_furniture(pages)
+    items, all_text, section = [], [], ""
     for pno, (p, sc) in enumerate(zip(pages, scanned_flags), start=1):
         its, lines = page_items(p, pno, out_dir, skip, sc, pre[pno - 1])
         all_text.append("\n".join(l["text"] for l in pre[pno - 1][0]))
+        # A page with nothing but a big heading starts a section ("T-SHIRTS", "MUGS").
+        if not sc and not its and not photo_regions_text(p):
+            words = [l for l in lines if norm(l["text"]) not in skip and len(re.sub(r"[^A-Za-z]", "", l["text"])) >= 3]
+            if words:
+                big = max(l["size"] for l in words)
+                # Top to bottom, with the "&" that stands on a line of its own ("BOTTLES / & / TUMBLERS").
+                head = [l for l in lines if l["size"] >= big - 0.5 and (l in words or l["text"].strip() == "&")]
+                section = nice(" ".join(l["text"].strip() for l in sorted(head, key=lambda l: (l["bbox"][1], l["bbox"][0]))))[:60]
+        for it in its:
+            it["section"] = section
         items.extend(its)
     # A cover picture on the first page is not a product when the pages after it have products.
     first = [it for it in items if it["page"] == 1]
@@ -749,7 +980,7 @@ def main():
     header_counts = sorted(((c, t) for t, c in counts.items() if t in skip and len(t) > 6), reverse=True)
     for ls in (scanned_lines or text_pages):
         for l in ls:
-            if norm(l["text"]) in skip and len(l["text"]) > 6 and not PAGE_NO_RE.match(l["text"]):
+            if norm(l["text"]) in skip and len(l["text"]) > 6 and not PAGE_NO_RE.match(l["text"]) and not re.search(r"\d{5}", l["text"]):
                 title = l["text"]
                 break
         if title:
@@ -757,7 +988,8 @@ def main():
     for it in items:
         if norm(it["name"]) in skip:
             it["name"] = ""
-        nm = re.sub(r"^\s*\d{1,3}\s*[.)|-]\s+", "", it["name"])
+        # Serial numbers in front of a name are dropped; in a grid they are the product's code ("503 - BLACK").
+        nm = it["name"] if "category" in it else re.sub(r"^\s*\d{1,3}\s*[.)|-]\s+", "", it["name"])
         # OCR noise in front of a name ("CO) C) Pure Brass")
         nm = re.sub(r"^(?:\W*[A-Za-z]{0,2}\W+\s*)+(?=[A-Z0-9])", "", nm) if re.match(r"^\W*[A-Za-z]{0,2}\)", nm) else nm
         it["name"] = nm.strip(" |-–·")[:120]
@@ -772,7 +1004,8 @@ def main():
             m = MOQ_RE.search(words)
             it["minQty"] = int(m.group(1)) if m and 0 < int(m.group(1)) <= 100000 else 1
         k = re.sub(r"[^a-z0-9]", "", it["name"].lower())
-        if k and k in seen:
+        # Only a bare repeat (a summary price list) is merged; two photos mean two products.
+        if k and k in seen and not (it["images"] and seen[k]["images"]) and (None in (it["price"], seen[k]["price"]) or it["price"] == seen[k]["price"]):
             first = seen[k]
             if not first["images"] and it["images"]:
                 first["images"] = it["images"]
@@ -789,7 +1022,8 @@ def main():
         "pages": len(pages),
         "method": "pdf-ocr" if all(scanned_flags) else ("pdf-mixed" if any(scanned_flags) else "pdf-text"),
         "title": title,
-        "items": items[:300],
+        "items": items[:2000],
+        "truncated": len(doc) > len(pages) or len(items) > 2000,
         "emptyPages": [n for n in range(1, len(pages) + 1) if not any(it["page"] == n for it in items)],
         "text": "\n\n".join(all_text)[:20000],
     }, ensure_ascii=False))
